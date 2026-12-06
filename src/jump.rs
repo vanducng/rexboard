@@ -252,8 +252,6 @@ fn app_client(configured: Option<String>) -> Option<String> {
         .or(configured)
 }
 
-const NO_APP_HERE: &str = "no Rex app is running on this machine; a jump switches panes in the app on the machine rexboard runs on";
-
 /// Turns a Lua reply into an error the reader can act on. `what` names the action in Rex's own
 /// failures, and `retry` is the command to run again once the app answers. `waited` is the host
 /// a jump kept asking through, and for how long.
@@ -286,6 +284,10 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
             .collect()
     };
     let (step, error) = (text("step"), text("error"));
+    let show = retry.strip_prefix("rexboard jump ").map_or_else(
+        || "rexboard show KEY".to_owned(),
+        |key| format!("rexboard show {key}"),
+    );
     Err(match reply["code"].as_str() {
         Some("ambiguous_client") => Error::AmbiguousClient {
             message: format!(
@@ -295,15 +297,21 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
             steps: pick_one(),
         },
         Some("no_unix_app") => Error::AmbiguousClient {
-            message: NO_APP_HERE.to_owned(),
+            message: format!(
+                "no Rex app is running on this machine; only a jump needs it. Read the pane with {show}, or run rexboard on the machine that has the app"
+            ),
             steps: vec![
                 "open the Rex app on this machine".to_owned(),
                 "rex client ls".to_owned(),
             ],
         },
         Some("no_app") => Error::AmbiguousClient {
-            message: "no Rex app is connected to this host's Rex server".to_owned(),
-            steps: vec!["open the Rex app".to_owned(), "rex client ls".to_owned()],
+            message: "no Rex app is connected to this host's Rex server; open the Rex app on this machine"
+                .to_owned(),
+            steps: vec![
+                "open the Rex app on this machine".to_owned(),
+                "rex client ls".to_owned(),
+            ],
         },
         Some("no_window") => Error::RexExplained {
             message: format!(

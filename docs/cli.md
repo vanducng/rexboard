@@ -555,7 +555,7 @@ Exit 1 is one of:
 - `NO_MARKED_ROW`: `next --marked` with no marked row (or none marked by the SOURCE given); prints `no marked row · * marks one, or see [[mark]] in config.toml`, or `no row marked by SOURCE · see rexboard ls --marked`.
 - `NO_BOARD_NUMBERS`: `jump --shown` with no resident board showing numbers; prints `no board is showing numbers · open rexboard board`.
 - `NOT_FOUND`: no such key, no pane holding mark a letter (`jump @a`), no row N (`no row N · rows 1-M on the board` for `--shown`), or for `jump -`, `no previous jump yet` or `previous pane is gone`.
-- `AMBIGUOUS_CLIENT`: no app client named, and none, or apps with a different label or version, on the unix socket; the message says which, and the next steps name each app (`open the Rex app on this machine` when there is none: a label names only this machine's apps, so an app connected from another machine is never offered).
+- `AMBIGUOUS_CLIENT`: no app client is named and more than one app is on the unix socket, with a different label or version; the message lists each and the next steps name them. It is also the code when there is no app to pick: no Rex app is running on this machine. The message then says so, and that only a jump needs the app: `rexboard show KEY` reads the pane, or run rexboard on the machine that has the app. The next step is `open the Rex app on this machine`. An app connected from another machine is never offered, because a label names this machine's apps only.
 - `CONFIG`: config.toml cannot be read or has an unknown key, or `client` names no app.
 - `REX`: a step in Rex failed; the message names it.
 
