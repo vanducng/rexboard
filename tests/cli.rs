@@ -3834,6 +3834,64 @@ fn jump_without_a_usable_app_says_which_case() {
 }
 
 #[test]
+fn a_jump_says_what_to_do_when_the_app_has_no_window_or_is_not_connected() {
+    let serve = needing();
+    let fail = |reply: &str| {
+        let out = serve
+            .needing_cmd()
+            .env("FAKE_REX_JUMP_REPLY", reply)
+            .args(["--json", "jump", "mini/block:seat-old"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone();
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["error"].clone()
+    };
+    let windowless = fail(
+        r#"{"ok":false,"code":"no_window","step":"session.select","error":"stream response \"control-1\" failed: Rex has no window to act in. (status=400 code=not_supported)"}"#,
+    );
+    assert_eq!(
+        windowless["message"],
+        "the Rex app on this Mac has no window open; open one, then rexboard jump mini/block:seat-old"
+    );
+    assert_eq!(
+        windowless["next_steps"],
+        serde_json::json!(["rexboard jump mini/block:seat-old", "rex client ls"])
+    );
+    assert!(
+        windowless["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Rex has no window to act in"),
+        "Rex's own text stays in the detail: {windowless}"
+    );
+    let away = fail(r#"{"ok":false,"code":"not_connected","host":"mini"}"#);
+    assert_eq!(
+        away["message"],
+        "this Mac's Rex app is not connected to mini"
+    );
+    assert_eq!(
+        away["next_steps"],
+        serde_json::json!([
+            "open the Rex app on this Mac and check that it shows mini",
+            "rex client ls"
+        ])
+    );
+    let versions = fail(
+        r#"{"ok":false,"code":"ambiguous_client","labels":["app"],"apps":["app 1.0.0","app 1.0.1"]}"#,
+    );
+    assert_eq!(
+        versions["message"],
+        "more than one Rex app is on this host's unix socket: app 1.0.0, app 1.0.1"
+    );
+    assert_eq!(
+        versions["next_steps"][0],
+        "client = \"app\" in config.toml, or REX_CLIENT=app"
+    );
+}
+
+#[test]
 fn next_outside_a_pane_starts_after_the_last_jump() {
     let serve = needing();
     for key in ["seat-old", "seat-new", "seat-done"] {

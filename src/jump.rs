@@ -265,6 +265,12 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
         .flatten()
         .filter_map(|label| label.as_str().map(str::to_owned))
         .collect();
+    let apps: Vec<String> = reply["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|app| app.as_str().map(str::to_owned))
+        .collect();
     let text = |field: &str| {
         reply[field]
             .as_str()
@@ -282,7 +288,7 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
         Some("ambiguous_client") => Error::AmbiguousClient {
             message: format!(
                 "more than one Rex app is on this host's unix socket: {}",
-                labels.join(", ")
+                if apps.is_empty() { &labels } else { &apps }.join(", ")
             ),
             steps: pick_one(),
         },
@@ -297,6 +303,22 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
             message: "no Rex app is connected to this host's Rex server".to_owned(),
             steps: vec!["open the Rex app".to_owned(), "rex client ls".to_owned()],
         },
+        Some("no_window") => Error::RexExplained {
+            message: format!("the Rex app on this Mac has no window open; open one, then {retry}"),
+            steps: vec![retry.to_owned(), "rex client ls".to_owned()],
+            detail: error,
+        },
+        Some("not_connected") => {
+            let host = text("host");
+            Error::RexExplained {
+                message: format!("this Mac's Rex app is not connected to {host}"),
+                steps: vec![
+                    format!("open the Rex app on this Mac and check that it shows {host}"),
+                    "rex client ls".to_owned(),
+                ],
+                detail: format!("no app client from this Mac's Tailscale node on {host}"),
+            }
+        }
         Some("no_client") => Error::Config(format!(
             "{}; the app clients are: {}",
             text("error"),

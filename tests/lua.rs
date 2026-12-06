@@ -306,3 +306,98 @@ fn a_flag_with_a_space_and_a_star_reaches_rexboard_as_one_argument() {
     let ran = popup_command("tiled", Some("session=my api*"), "0", "", false);
     assert_eq!(ran.board, "board\n--once\n--keep\nsession=my api*\n");
 }
+
+fn jump(scenario: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(lua())
+        .arg(root.join("tests/fixtures/jump-harness.lua"))
+        .args([root.join("src/lua").to_str().unwrap(), scenario])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_jump_to_another_host_tries_each_connection_of_the_app_until_one_has_the_window() {
+    assert_eq!(
+        jump("remote-first-has-no-window"),
+        "ok performed=r1:declined,r2:ok",
+        "Rex for Mac holds two connections to a server and only one has the window"
+    );
+    assert_eq!(
+        jump("remote-first-has-the-window"),
+        "ok performed=r1:ok",
+        "the second connection is not asked once the first selected"
+    );
+}
+
+#[test]
+fn a_jump_to_another_host_fails_with_the_apps_reason_when_no_connection_can_select() {
+    let none = jump("remote-none-has-a-window");
+    assert!(
+        none.starts_with("code=no_window performed=r1:declined,r2:declined error="),
+        "a code the caller can explain, not Rex's sentence alone: {none}"
+    );
+    assert!(none.contains("Rex has no window to act in"), "{none}");
+    let slow = jump("remote-first-times-out");
+    assert!(
+        slow.starts_with("step=session.select performed=r1:timeout error="),
+        "a slow connection is reported, and the others are not asked: {slow}"
+    );
+    assert!(slow.contains("code=timeout"), "{slow}");
+    assert_eq!(
+        jump("remote-no-app-from-this-node"),
+        "code=not_connected host=mini"
+    );
+}
+
+#[test]
+fn a_jump_on_this_host_treats_the_connections_of_one_app_as_one_app() {
+    assert_eq!(jump("local-one-app"), "ok performed=l1:ok");
+    assert_eq!(
+        jump("local-two-connections-one-window"),
+        "ok performed=l1:ok",
+        "another label over Tailscale and a cli client are not this Mac's app"
+    );
+    assert_eq!(
+        jump("local-window-connection-last"),
+        "ok performed=l1:declined,l2:ok"
+    );
+}
+
+#[test]
+fn different_apps_on_the_unix_socket_are_still_ambiguous_until_one_is_named() {
+    assert_eq!(
+        jump("local-two-different-apps"),
+        "code=ambiguous_client labels=desk,spare apps=desk 1.0.0,spare 1.0.0"
+    );
+    assert_eq!(
+        jump("local-two-versions"),
+        "code=ambiguous_client labels=desk apps=desk 1.0.0,desk 1.1.0",
+        "one label at two versions is two apps, and each is listed once with its version"
+    );
+    assert_eq!(
+        jump("local-only-remote-apps"),
+        "code=no_unix_app labels=mini"
+    );
+    assert_eq!(
+        jump("local-named-by-label"),
+        "ok performed=l1:declined,l2:ok",
+        "a label names an app, whatever number of connections it holds"
+    );
+    assert_eq!(jump("local-named-by-id"), "ok performed=l2:ok");
+}
+
+#[test]
+fn a_label_names_this_macs_app_and_never_another_machines_of_the_same_label() {
+    assert_eq!(
+        jump("local-named-label-on-another-machine"),
+        "code=no_window performed=l1:declined error=stream response \"control-1\" failed: Rex has no window to act in. (status=400 code=not_supported)",
+        "a label takes this Mac's connections only; another machine's app of that label is not asked"
+    );
+}
