@@ -15,7 +15,7 @@ local function remote_app()
   for _, c in ipairs(apps_in(list)) do
     if c.principal and c.principal.node == node then mine[#mine + 1] = c end
   end
-  if #mine == 0 then return nil, fail("client.list", "this Mac's Rex app is not connected to " .. a.host) end
+  if #mine == 0 then return nil, { ok = false, code = "not_connected", host = a.host } end
   return mine
 end
 
@@ -50,4 +50,4 @@ for _, app in ipairs(conns) do
   if not declined(perr) then return fail("session.select", perr) end
   last = perr
 end
-return fail("session.select", last)
+return { ok = false, code = "no_window", step = "session.select", error = tostring(last) }

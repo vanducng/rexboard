@@ -39,7 +39,7 @@ field."session-prefix.project" = "api-?"
 
 | Key | Type | Default | What |
 | --- | --- | --- | --- |
-| `client` | string | none | The app client that takes jumps on this host, by its label (`rex client ls`) or id. `REX_CLIENT` in the environment wins over it. With neither, rexboard uses the one app connected over the unix socket (all its connections, for a label names every connection that carries it), and fails with `AMBIGUOUS_CLIENT` when there is none there or more than one app; the message says which and names each app. A jump to a remote host uses the app connected from this Mac's Tailscale node instead |
+| `client` | string | none | The Rex app that takes jumps on this host, by label (`rex client ls`) or client id. A label takes every unix connection of the app, which you want: Rex for Mac lists one app twice and only one connection has the window. An id names one connection, so jumps fail if it is the one with no window. `REX_CLIENT` wins. With neither, rexboard uses the one app on the unix socket, or fails with `AMBIGUOUS_CLIENT`. A remote host uses the app connected from this Mac's Tailscale node |
 | `hosts.exclude` | array of strings | `[]` | Remote hosts to leave out of `ls`, `watch` and the board |
 | `extensions.enabled` | array of strings | `[]` | The [extensions](extensions.md) serve runs. A directory dropped in runs nothing until it is named here |
 | `extensions.dirs` | array of strings | `[]` | Roots to look in for extensions after `$XDG_CONFIG_HOME/rexboard/extensions`. `~/` is your home. The first extension of a name wins |
