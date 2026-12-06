@@ -1102,6 +1102,27 @@ mod tests {
     }
 
     #[test]
+    fn a_block_label_line_renames_the_pane_on_its_row() {
+        let mut board = Board::default();
+        board
+            .apply(
+                "mini",
+                &snapshot(json!([block(
+                    "block:seat",
+                    "working",
+                    "2026-01-01T00:00:00Z"
+                )])),
+                at(0),
+            )
+            .unwrap();
+        assert_eq!(board.rows(at(1))[0].pane.pane, "shell");
+        let renamed = r#"{"v":1,"type":"label","kind":"block","session_id":"session:api","id":"block:seat","label":"seat-b"}"#;
+        let changed = board.apply("mini", &line(renamed), at(2)).unwrap();
+        assert_eq!(changed.len(), 1, "the row is announced as changed");
+        assert_eq!(board.rows(at(3))[0].pane.pane, "seat-b");
+    }
+
+    #[test]
     fn an_old_working_report_with_an_idle_pane_is_suspect() {
         let mut board = Board::default();
         let blocks = json!([
