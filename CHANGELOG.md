@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.1](https://github.com/vanducng/rexboard/compare/v0.36.0...v0.36.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **jump:** ask each connection of the Rex app until one has the window ([#184](https://github.com/vanducng/rexboard/issues/184)) ([47e2d48](https://github.com/vanducng/rexboard/commit/47e2d48820d2ad7f7b47bdacb373078b98ec5dc8))
+
 ## [0.36.0](https://github.com/vanducng/rexboard/compare/v0.35.0...v0.36.0) (2026-11-23)
 
 
