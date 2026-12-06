@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.37.0](https://github.com/vanducng/rexboard/compare/v0.36.1...v0.37.0) (2026-12-06)
+
+
+### Features
+
+* **rex:** submit a line as one input and read only the screen on Rex Server 1.0.2 ([#186](https://github.com/vanducng/rexboard/issues/186)) ([4db026f](https://github.com/vanducng/rexboard/commit/4db026fd7b8524639ac9390c23845392fc6b183e))
+
+
+### Bug Fixes
+
+* **board:** show a renamed pane and give working no-app jump advice ([#188](https://github.com/vanducng/rexboard/issues/188)) ([0ffc45a](https://github.com/vanducng/rexboard/commit/0ffc45abc5a542262aab35af20fdfb58edbf6725))
+
 ## [0.36.1](https://github.com/vanducng/rexboard/compare/v0.36.0...v0.36.1) (2026-12-06)
 
 
