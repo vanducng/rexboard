@@ -104,8 +104,8 @@ local scenarios = {
     return {
       host = "local",
       list = {
-        app("client:l1", "desk", "unix", "1.0.0"),
-        app("client:l2", "desk", "unix", "1.1.0"),
+        app("client:l1", "desk", "unix", nil, "1.0.0"),
+        app("client:l2", "desk", "unix", nil, "1.1.0"),
       },
       answers = answers,
       args = {},

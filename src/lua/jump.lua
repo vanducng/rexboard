@@ -4,22 +4,24 @@
 local remote = a.host ~= "local"
 local api = remote and rex.server(a.host) or rex
 
--- This Mac's app as a client of a remote server: the app connected from this Mac's node.
+-- This Mac's app as clients of a remote server: every app connection from this Mac's node.
 local function remote_app()
   local me, err = api.call("server.whoami")
   local node = me and me.principal and me.principal.node
   if not node then return nil, fail("server.whoami", err or ("no Tailscale identity on " .. a.host)) end
   local list, lerr = api.call("client.list")
   if not list then return nil, fail("client.list", lerr) end
+  local mine = {}
   for _, c in ipairs(apps_in(list)) do
-    if c.principal and c.principal.node == node then return c end
+    if c.principal and c.principal.node == node then mine[#mine + 1] = c end
   end
-  return nil, fail("client.list", "this Mac's Rex app is not connected to " .. a.host)
+  if #mine == 0 then return nil, fail("client.list", "this Mac's Rex app is not connected to " .. a.host) end
+  return mine
 end
 
-local app, why
-if remote then app, why = remote_app() else app, why = local_app() end
-if not app then return why end
+local conns, why
+if remote then conns, why = remote_app() else conns, why = local_app() end
+if not conns then return why end
 
 -- focus_block acts only on a session this stream is attached to.
 local _, aerr = api.call("session.attach", { session_id = a.session_id })
@@ -27,14 +29,25 @@ if aerr then return fail("session.attach", aerr) end
 local _, ferr = api.call("session.focus_block", { session_id = a.session_id, block_id = a.block_id })
 if ferr then return fail("session.focus_block", ferr) end
 
-local _, perr = api.call("client.perform", {
-  client_id = app.client_id,
-  action = "session.select",
-  args = { session_id = a.session_id, window_id = a.window_id },
-  origin = "api",
-  -- Under rexboard's 10s limit on rex do, so an app that does not answer fails here with its
-  -- own reason, and rexboard decides whether to ask again.
-  timeout_ms = a.select_ms or 5000,
-})
-if perr then return fail("session.select", perr) end
-return { ok = true }
+-- A connection without the window answers not_supported at once; the next one may have it. Any
+-- other failure, a timeout included, stops here, so a slow app is never asked twice at once.
+local function declined(err)
+  return tostring(err):find("code=not_supported", 1, true) ~= nil
+end
+
+local last
+for _, app in ipairs(conns) do
+  local _, perr = api.call("client.perform", {
+    client_id = app.client_id,
+    action = "session.select",
+    args = { session_id = a.session_id, window_id = a.window_id },
+    origin = "api",
+    -- Under rexboard's 10s limit on rex do, so an app that does not answer fails here with its
+    -- own reason, and rexboard decides whether to ask again.
+    timeout_ms = a.select_ms or 5000,
+  })
+  if not perr then return { ok = true } end
+  if not declined(perr) then return fail("session.select", perr) end
+  last = perr
+end
+return fail("session.select", last)
