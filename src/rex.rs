@@ -24,13 +24,8 @@ pub const TAIL: &str = concat!(include_str!("lua/tail.lua"), "\nreturn tail(rex.
 /// mode tells a typed draft from a dim placeholder.
 pub const READ: &str = concat!(
     include_str!("lua/tail.lua"),
-    r#"
-local t = tail(rex.args)
-if t.ok then
-  local v = tail({ session_id = rex.args.session_id, block_id = rex.args.block_id, max_bytes = 4096, format = "vt" })
-  t.vt = v.ok and v.text or nil
-end
-return t"#
+    "\n",
+    include_str!("lua/read.lua")
 );
 
 static FDS: Mutex<()> = Mutex::new(());
