@@ -1,4 +1,4 @@
--- Runs before jump.lua: this Mac's Rex app, as the connections it holds among a server's clients.
+-- Runs before jump.lua: this machine's Rex app, as the connections it holds among a server's clients.
 local a = rex.args
 
 local function fail(step, err)
@@ -50,11 +50,16 @@ local function one_app(conns)
   return true
 end
 
--- This Mac's app on the local server: the one asked for, else the app on the unix socket.
+-- This machine's app on the local server: the one asked for, else the app on the unix socket. A
+-- label names only these, so an error lists only these.
 local function local_app()
   local list, err = rex.call("client.list")
   if not list then return nil, fail("client.list", err) end
   local apps = apps_in(list)
+  local mine = {}
+  for _, c in ipairs(apps) do
+    if c.principal and c.principal.transport == "unix" then mine[#mine + 1] = c end
+  end
   if a.app_client then
     local named = {}
     for _, c in ipairs(apps) do
@@ -65,14 +70,10 @@ local function local_app()
     end
     if #named > 0 then return named end
     return nil, { ok = false, code = "no_client", error = "no Rex app client named " .. a.app_client,
-      labels = labels(apps) }
+      labels = labels(mine) }
   end
   if #apps == 0 then return nil, { ok = false, code = "no_app" } end
-  local mine = {}
-  for _, c in ipairs(apps) do
-    if c.principal and c.principal.transport == "unix" then mine[#mine + 1] = c end
-  end
-  if #mine == 0 then return nil, { ok = false, code = "no_unix_app", labels = labels(apps) } end
+  if #mine == 0 then return nil, { ok = false, code = "no_unix_app" } end
   if one_app(mine) then return mine end
   return nil, { ok = false, code = "ambiguous_client", labels = labels(mine), apps = versions(mine) }
 end
