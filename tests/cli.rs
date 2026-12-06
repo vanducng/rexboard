@@ -3816,17 +3816,20 @@ fn jump_without_a_usable_app_says_which_case() {
     assert_eq!(none["code"], "AMBIGUOUS_CLIENT");
     assert_eq!(
         none["message"],
-        "no Rex app is connected to this host's Rex server"
+        "no Rex app is connected to this host's Rex server; open the Rex app on this machine"
     );
     assert_eq!(
         none["next_steps"],
-        serde_json::json!(["open the Rex app", "rex client ls"])
+        serde_json::json!(["open the Rex app on this machine", "rex client ls"])
     );
     // The apps listed are another machine's; a label cannot name them, so none is offered.
     let elsewhere = fail(r#"{"ok":false,"code":"no_unix_app","labels":["remote-app"]}"#);
-    assert_eq!(
-        elsewhere["message"],
-        "no Rex app is running on this machine; a jump switches panes in the app on the machine rexboard runs on"
+    let message = elsewhere["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(
+            "no Rex app is running on this machine; only a jump needs it. Read the pane with rexboard show "
+        ) && message.ends_with(", or run rexboard on the machine that has the app"),
+        "a way forward without the app: {message}"
     );
     assert_eq!(
         elsewhere["next_steps"],
