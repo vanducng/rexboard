@@ -1,0 +1,190 @@
+-- Runs src/lua/app.lua and jump.lua, as rexboard joins them, against a stand-in for Rex's Lua API.
+-- Usage: lua jump-harness.lua <src/lua dir> <scenario>
+-- Prints "ok performed=ID:answer,..." when the app was asked to select the session and one
+-- connection did, else "code=CODE labels=A,B" for the app.lua errors, or "step=STEP error=TEXT".
+-- An answer is ok, declined (the connection has no window), or timeout.
+local dir, scenario = arg[1], arg[2]
+
+local DECLINE =
+  'stream response "control-1" failed: Rex has no window to act in. (status=400 code=not_supported)'
+local TIMEOUT =
+  'stream response "control-2" failed: "desk" did not answer within 5s (status=504 code=timeout)'
+
+local function app(id, label, transport, node, version)
+  return {
+    client_id = id,
+    info = { kind = "app", name = "Rex", label = label, version = version or "1.0.0" },
+    principal = { transport = transport, node = node },
+  }
+end
+
+local cli = {
+  client_id = "client:cli",
+  info = { kind = "cli", name = "rex", version = "1.0.0" },
+  principal = { transport = "unix" },
+}
+
+-- What each connection answers to session.select; the rest say ok.
+local answers = {}
+
+local function remote(list, extra)
+  return { host = "mini", list = list, answers = answers, args = extra or {} }
+end
+
+local scenarios = {
+  -- Rex for Mac opens two connections to a server and only one of them has the window.
+  ["remote-first-has-no-window"] = function()
+    answers["client:r1"] = DECLINE
+    return remote({
+      cli,
+      app("client:other", "laptop", "tailscale", "laptop"),
+      app("client:r1", "desk", "tailscale", "desk"),
+      app("client:r2", "desk", "tailscale", "desk"),
+    })
+  end,
+  ["remote-first-has-the-window"] = function()
+    return remote({
+      app("client:r1", "desk", "tailscale", "desk"),
+      app("client:r2", "desk", "tailscale", "desk"),
+    })
+  end,
+  ["remote-none-has-a-window"] = function()
+    answers["client:r1"] = DECLINE
+    answers["client:r2"] = DECLINE
+    return remote({
+      app("client:r1", "desk", "tailscale", "desk"),
+      app("client:r2", "desk", "tailscale", "desk"),
+    })
+  end,
+  ["remote-first-times-out"] = function()
+    answers["client:r1"] = TIMEOUT
+    return remote({
+      app("client:r1", "desk", "tailscale", "desk"),
+      app("client:r2", "desk", "tailscale", "desk"),
+    })
+  end,
+  ["remote-no-app-from-this-node"] = function()
+    return remote({ app("client:other", "laptop", "tailscale", "laptop") })
+  end,
+  ["local-two-connections-one-window"] = function()
+    answers["client:l2"] = DECLINE
+    return {
+      host = "local",
+      list = {
+        cli,
+        app("client:l1", "desk", "unix"),
+        app("client:l2", "desk", "unix"),
+        app("client:far", "mini", "tailscale", "mini"),
+      },
+      answers = answers,
+      args = {},
+    }
+  end,
+  ["local-window-connection-last"] = function()
+    answers["client:l1"] = DECLINE
+    return {
+      host = "local",
+      list = { app("client:l1", "desk", "unix"), app("client:l2", "desk", "unix") },
+      answers = answers,
+      args = {},
+    }
+  end,
+  ["local-one-app"] = function()
+    return { host = "local", list = { app("client:l1", "desk", "unix") }, answers = answers, args = {} }
+  end,
+  ["local-two-different-apps"] = function()
+    return {
+      host = "local",
+      list = { app("client:l1", "desk", "unix"), app("client:l2", "spare", "unix") },
+      answers = answers,
+      args = {},
+    }
+  end,
+  ["local-two-versions"] = function()
+    return {
+      host = "local",
+      list = {
+        app("client:l1", "desk", "unix", "1.0.0"),
+        app("client:l2", "desk", "unix", "1.1.0"),
+      },
+      answers = answers,
+      args = {},
+    }
+  end,
+  ["local-named-by-label"] = function()
+    answers["client:l1"] = DECLINE
+    return {
+      host = "local",
+      list = {
+        app("client:l1", "desk", "unix"),
+        app("client:l2", "desk", "unix"),
+        app("client:l3", "spare", "unix"),
+      },
+      answers = answers,
+      args = { app_client = "desk" },
+    }
+  end,
+  ["local-named-by-id"] = function()
+    return {
+      host = "local",
+      list = { app("client:l1", "desk", "unix"), app("client:l2", "desk", "unix") },
+      answers = answers,
+      args = { app_client = "client:l2" },
+    }
+  end,
+  ["local-only-remote-apps"] = function()
+    return {
+      host = "local",
+      list = { app("client:far", "mini", "tailscale", "mini") },
+      answers = answers,
+      args = {},
+    }
+  end,
+}
+
+local scene = assert(scenarios[scenario], "no scenario " .. tostring(scenario))()
+
+local performed = {}
+local function call(method, args)
+  if method == "server.whoami" then return { principal = { node = "desk" } } end
+  if method == "client.list" then return { clients = scene.list } end
+  if method == "client.perform" then
+    local answer = scene.answers[args.client_id]
+    local tag = "ok"
+    if answer == DECLINE then tag = "declined" elseif answer == TIMEOUT then tag = "timeout" end
+    performed[#performed + 1] = args.client_id:gsub("^client:", "") .. ":" .. tag
+    if answer then return nil, answer end
+    return { performed_by = args.client_id }
+  end
+  return {}
+end
+
+rex = {
+  args = {
+    host = scene.host,
+    session_id = "session:api",
+    window_id = "window:api",
+    block_id = "block:seat-a",
+    select_ms = 5000,
+  },
+  call = call,
+  server = function() return { call = call } end,
+}
+for key, value in pairs(scene.args) do rex.args[key] = value end
+
+local source = ""
+for _, name in ipairs({ "app.lua", "jump.lua" }) do
+  local file = assert(io.open(dir .. "/" .. name))
+  source = source .. file:read("*a") .. "\n"
+  file:close()
+end
+local result = assert(load(source, "jump"))()
+
+local tried = table.concat(performed, ",")
+if result.ok then
+  print("ok performed=" .. tried)
+elseif result.code then
+  print("code=" .. result.code .. " labels=" .. table.concat(result.labels or {}, ","))
+else
+  print("step=" .. tostring(result.step) .. " performed=" .. tried .. " error=" .. tostring(result.error))
+end
