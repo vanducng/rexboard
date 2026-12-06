@@ -50,10 +50,16 @@ fn observer_announces_a_block_once_placed_and_follows_it_through_moves_detaches_
 }
 
 fn answer(front: &str, title: &str) -> String {
+    answer_on(front, title, &[])
+}
+
+/// `server` is `["new"]` or `["new", "fail"]` for a server that has the `input` method.
+fn answer_on(front: &str, title: &str, server: &[&str]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Command::new(lua())
         .arg(root.join("tests/fixtures/send-harness.lua"))
         .args([root.join("src/lua").to_str().unwrap(), front, title])
+        .args(server)
         .output()
         .unwrap();
     assert!(
@@ -66,7 +72,10 @@ fn answer(front: &str, title: &str) -> String {
 
 #[test]
 fn answer_goes_to_a_tmux_client_and_never_to_a_wrapper_or_a_shell() {
-    assert_eq!(answer("tmux", "seat-a"), "sent");
+    assert_eq!(
+        answer("tmux", "seat-a"),
+        "sent block.event,block.event | screen=true"
+    );
     assert_eq!(
         answer("tmux", "ask-only"),
         "refused status_changed idle → no status",
@@ -86,6 +95,133 @@ fn answer_goes_to_a_tmux_client_and_never_to_a_wrapper_or_a_shell() {
         answer("shell", "seat-a"),
         "refused not_harness zsh",
         "a shell in front is never answered"
+    );
+}
+
+#[test]
+fn a_text_answer_goes_out_as_one_input_where_the_server_has_it_and_as_two_events_where_not() {
+    assert_eq!(
+        answer_on("tmux", "seat-a", &["new"]),
+        "sent input | screen=true",
+        "a paste and Enter in one write"
+    );
+    assert_eq!(
+        answer_on("tmux", "seat-a", &["new", "fail"]),
+        "failed input bad_request",
+        "a failed write sent nothing, so no input line is left holding the text"
+    );
+    assert_eq!(
+        answer_on("tmux", "seat-a", &["old"]),
+        "sent block.event,block.event | screen=true",
+        "an older server keeps the paste event and the Enter key event"
+    );
+}
+
+/// screen-harness.lua: tail.lua or read.lua on a pane of 3000 rows with a 30-row screen.
+fn screen(server: &str, script: &str, flag: &str, budget: &str) -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(lua())
+        .arg(root.join("tests/fixtures/screen-harness.lua"))
+        .args([root.join("src/lua").to_str().unwrap(), server, script])
+        .args([flag, budget])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim_end()
+        .split('\t')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_screen_read_asks_a_server_with_area_for_the_screen_alone() {
+    assert_eq!(
+        screen("new", "tail", "screen", "49152"),
+        [
+            "true",
+            "describe,format+area:text",
+            "30",
+            "row2971",
+            "row3000",
+            "false"
+        ],
+        "one format call, no blob read"
+    );
+    assert_eq!(
+        screen("new", "tail", "screen", "100"),
+        [
+            "true",
+            "describe,format+area:text,blob_read",
+            "12",
+            "row2989",
+            "row3000",
+            "true"
+        ],
+        "a screen past the budget is read from its end"
+    );
+}
+
+#[test]
+fn a_screen_read_on_a_server_without_area_reads_the_end_of_the_scrollback() {
+    assert_eq!(
+        screen("old", "tail", "screen", "49152"),
+        [
+            "true",
+            "describe,format:text,blob_read",
+            "3000",
+            "row0001",
+            "row3000",
+            "false"
+        ],
+        "area is never sent: that server would return everything or refuse it"
+    );
+}
+
+#[test]
+fn a_read_that_wants_more_than_the_screen_never_asks_the_server_what_it_has() {
+    assert_eq!(
+        screen("new", "tail", "plain", "49152"),
+        [
+            "true",
+            "format:text,blob_read",
+            "3000",
+            "row0001",
+            "row3000",
+            "false"
+        ],
+        "the scrollback path, with no describe call"
+    );
+}
+
+#[test]
+fn answer_mode_reads_the_screen_for_its_text_and_its_styles_with_one_describe() {
+    assert_eq!(
+        screen("new", "read", "screen", "49152"),
+        [
+            "true",
+            "describe,format+area:text,format+area:vt",
+            "30",
+            "row2971",
+            "row3000",
+            "false"
+        ]
+    );
+    assert_eq!(
+        screen("old", "read", "screen", "49152"),
+        [
+            "true",
+            "describe,format:text,blob_read,format:vt,blob_read",
+            "3000",
+            "row0001",
+            "row3000",
+            "false"
+        ]
     );
 }
 

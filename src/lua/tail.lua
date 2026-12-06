@@ -1,8 +1,28 @@
 -- Reads the end of one pane: `format` with a tiny max_bytes gives the size and a blob id, then
 -- `blob_read` reads only the last a.max_bytes. Rex renders the whole scrollback on its side, but
--- only the tail crosses the wire. Defines `tail` only, so another script can reuse it.
+-- only the tail crosses the wire. Defines `tail` and `caps`, so another script can reuse them.
 -- a.format is "text" when left out; "vt" keeps the styles, as answer mode's draft check needs.
+-- With a.screen, a read that needs only the live screen asks a server that can for just that,
+-- in one call; any other server gets the end of the scrollback.
 -- Returns { ok = true, text, total, cut }, or { ok = false, step, error }.
+
+-- What this server's terminal offers, from its own method schemas and asked once per script: an
+-- older server ignores an unknown `format` argument and returns everything, so only the schema
+-- tells the two apart. Call it after session.attach.
+local offered = {}
+function caps(a)
+  if not offered[a.block_id] then
+    local d = rex.call("session.describe_block", { session_id = a.session_id, block_id = a.block_id })
+    local methods = d and d.api and d.api.methods or {}
+    local format = methods.format and methods.format.input_schema or {}
+    offered[a.block_id] = {
+      input = methods.input ~= nil,
+      area = format.properties ~= nil and format.properties.area ~= nil,
+    }
+  end
+  return offered[a.block_id]
+end
+
 function tail(a)
   local term = "com.superlogical.terminal"
   local function fail(step, err)
@@ -16,7 +36,12 @@ function tail(a)
   local _, aerr = rex.call("session.attach", { session_id = a.session_id })
   if aerr then return fail("session.attach", aerr) end
   -- max_bytes 0 would mean everything.
-  local f, ferr = call("format", { format = a.format or "text", unwrap = true, max_bytes = 1 })
+  local ask = { format = a.format or "text", unwrap = true, max_bytes = 1 }
+  if a.screen and caps(a).area then
+    ask.area = { from = { tag = "active", x = 0, y = 0 } }
+    ask.max_bytes = a.max_bytes
+  end
+  local f, ferr = call("format", ask)
   if not f then return fail("format", ferr) end
   if not f.id then
     local text = f.content or ""

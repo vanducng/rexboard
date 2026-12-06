@@ -1,7 +1,8 @@
 -- Answers one pane, after checking it still shows what the operator answered: the same status
 -- report, an agent (not a shell) in front, and the same dialog or input line on screen. Runs after
--- tail.lua, so the re-read is the card's own. Sends one digit key with no Enter, or a paste then
--- Enter; never Esc or Ctrl+C. Returns { ok = true }, { ok = false, code, detail } for a refusal
+-- tail.lua, so the re-read is answer mode's own. Sends one digit key with no Enter, or a paste then
+-- Enter (one `input` where the server has it, else a paste event and an Enter key event); never
+-- Esc or Ctrl+C. Returns { ok = true }, { ok = false, code, detail } for a refusal
 -- that sent nothing, or { ok = false, step, error }.
 local a = rex.args
 local term = "com.superlogical.terminal"
@@ -71,7 +72,7 @@ end
 if not front and (fg.argv0 or ""):match("/sh$") then return refuse("wrapped", fg.name) end
 if not front then return refuse("not_harness", fg.name or "nothing") end
 
-local t = tail(a)
+local t = tail({ session_id = a.session_id, block_id = a.block_id, max_bytes = a.max_bytes, screen = true })
 if not t.ok then return t end
 local lines = {}
 for line in (t.text .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
@@ -133,6 +134,16 @@ if a.action.pick then
 else
   local text = a.action.text or ""
   if text == "" or text:find("%c") then return refuse("bad_action", "text") end
+  if caps(a).input then
+    -- One write: no other input lands between the text and Enter, and a refusal sent nothing.
+    local _, err = rex.block.call(term, "input", {
+      session_id = a.session_id,
+      block_id = a.block_id,
+      parts = { { paste = text }, { key = "enter" } },
+    })
+    if err then return fail("input", err) end
+    return { ok = true }
+  end
   events = {
     { type = "paste", payload = { text = text } },
     { type = "key", payload = { key = "enter", action = "press" } },
