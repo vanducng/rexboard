@@ -34,7 +34,7 @@ local function session_entry(api, s, placed)
     local win = by_id[b.window_id]
     if win and b.creator_name == term and b.placement == "placed" then
       win.blocks[#win.blocks + 1] = block(api, s.session_id, b)
-      if placed then placed[b.block_id] = { session = s.session_id, window = b.window_id } end
+      if placed then placed[b.block_id] = { session = s.session_id, window = b.window_id, label = b.label } end
     end
   end
   return { session_id = s.session_id, label = s.label, windows = windows }
