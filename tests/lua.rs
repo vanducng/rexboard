@@ -9,7 +9,7 @@ fn lua() -> &'static str {
 }
 
 #[test]
-fn observer_announces_a_block_once_placed_and_follows_it_through_moves_and_detaches() {
+fn observer_announces_a_block_once_placed_and_follows_it_through_moves_detaches_and_renames() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Command::new(lua())
         .arg(root.join("tests/fixtures/observer-harness.lua"))
@@ -42,6 +42,9 @@ fn observer_announces_a_block_once_placed_and_follows_it_through_moves_and_detac
             "window_closed ",
             "block_closed mv",
             "block_created mv",
+            "block_created nm",
+            "label nm",
+            "label nm",
         ]
     );
 }
