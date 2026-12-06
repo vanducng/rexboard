@@ -386,7 +386,16 @@ fn different_apps_on_the_unix_socket_are_still_ambiguous_until_one_is_named() {
     );
     assert_eq!(
         jump("local-only-remote-apps"),
-        "code=no_unix_app labels=mini"
+        "code=no_unix_app",
+        "another machine's app is not offered: a label cannot name it"
+    );
+    assert_eq!(
+        jump("local-named-label-with-only-remote-apps"),
+        "code=no_client labels= error=no Rex app client named mini"
+    );
+    assert_eq!(
+        jump("local-unknown-label-among-remote-apps"),
+        "code=no_client labels=desk error=no Rex app client named other"
     );
     assert_eq!(
         jump("local-named-by-label"),

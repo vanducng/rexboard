@@ -3822,14 +3822,29 @@ fn jump_without_a_usable_app_says_which_case() {
         none["next_steps"],
         serde_json::json!(["open the Rex app", "rex client ls"])
     );
+    // The apps listed are another machine's; a label cannot name them, so none is offered.
     let elsewhere = fail(r#"{"ok":false,"code":"no_unix_app","labels":["remote-app"]}"#);
     assert_eq!(
         elsewhere["message"],
-        "no Rex app is on this host's unix socket; app clients: remote-app"
+        "no Rex app is running on this machine; a jump switches panes in the app on the machine rexboard runs on"
     );
     assert_eq!(
-        elsewhere["next_steps"][0],
-        "client = \"remote-app\" in config.toml, or REX_CLIENT=remote-app"
+        elsewhere["next_steps"],
+        serde_json::json!(["open the Rex app on this machine", "rex client ls"])
+    );
+    let unknown = fail(
+        r#"{"ok":false,"code":"no_client","error":"no Rex app client named far","labels":[]}"#,
+    );
+    assert_eq!(
+        unknown["message"],
+        "no Rex app client named far; no Rex app is running on this machine"
+    );
+    let named = fail(
+        r#"{"ok":false,"code":"no_client","error":"no Rex app client named far","labels":["desk"]}"#,
+    );
+    assert_eq!(
+        named["message"],
+        "no Rex app client named far; the app clients are: desk"
     );
 }
 
@@ -3853,7 +3868,7 @@ fn a_jump_says_what_to_do_when_the_app_has_no_window_or_is_not_connected() {
     );
     assert_eq!(
         windowless["message"],
-        "the Rex app on this Mac has no window open; open one, then rexboard jump mini/block:seat-old"
+        "the Rex app on this machine has no window open; open one, then rexboard jump mini/block:seat-old"
     );
     assert_eq!(
         windowless["next_steps"],
@@ -3869,12 +3884,12 @@ fn a_jump_says_what_to_do_when_the_app_has_no_window_or_is_not_connected() {
     let away = fail(r#"{"ok":false,"code":"not_connected","host":"mini"}"#);
     assert_eq!(
         away["message"],
-        "this Mac's Rex app is not connected to mini"
+        "this machine's Rex app is not connected to mini"
     );
     assert_eq!(
         away["next_steps"],
         serde_json::json!([
-            "open the Rex app on this Mac and check that it shows mini",
+            "open the Rex app on this machine and check that it shows mini",
             "rex client ls"
         ])
     );
