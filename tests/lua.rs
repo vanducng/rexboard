@@ -9,7 +9,7 @@ fn lua() -> &'static str {
 }
 
 #[test]
-fn observer_announces_a_block_once_placed_and_follows_it_through_moves_and_detaches() {
+fn observer_announces_a_block_once_placed_and_follows_it_through_moves_detaches_and_renames() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Command::new(lua())
         .arg(root.join("tests/fixtures/observer-harness.lua"))
@@ -42,6 +42,9 @@ fn observer_announces_a_block_once_placed_and_follows_it_through_moves_and_detac
             "window_closed ",
             "block_closed mv",
             "block_created mv",
+            "block_created nm",
+            "label nm",
+            "label nm",
         ]
     );
 }
@@ -519,7 +522,16 @@ fn different_apps_on_the_unix_socket_are_still_ambiguous_until_one_is_named() {
     );
     assert_eq!(
         jump("local-only-remote-apps"),
-        "code=no_unix_app labels=mini"
+        "code=no_unix_app",
+        "another machine's app is not offered: a label cannot name it"
+    );
+    assert_eq!(
+        jump("local-named-label-with-only-remote-apps"),
+        "code=no_client labels= error=no Rex app client named mini"
+    );
+    assert_eq!(
+        jump("local-unknown-label-among-remote-apps"),
+        "code=no_client labels=desk error=no Rex app client named other"
     );
     assert_eq!(
         jump("local-named-by-label"),

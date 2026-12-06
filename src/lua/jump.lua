@@ -4,7 +4,7 @@
 local remote = a.host ~= "local"
 local api = remote and rex.server(a.host) or rex
 
--- This Mac's app as clients of a remote server: every app connection from this Mac's node.
+-- This machine's app as clients of a remote server: every app connection from this machine's node.
 local function remote_app()
   local me, err = api.call("server.whoami")
   local node = me and me.principal and me.principal.node

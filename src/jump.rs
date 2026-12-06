@@ -284,6 +284,10 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
             .collect()
     };
     let (step, error) = (text("step"), text("error"));
+    let show = retry.strip_prefix("rexboard jump ").map_or_else(
+        || "rexboard show KEY".to_owned(),
+        |key| format!("rexboard show {key}"),
+    );
     Err(match reply["code"].as_str() {
         Some("ambiguous_client") => Error::AmbiguousClient {
             message: format!(
@@ -294,36 +298,48 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
         },
         Some("no_unix_app") => Error::AmbiguousClient {
             message: format!(
-                "no Rex app is on this host's unix socket; app clients: {}",
-                labels.join(", ")
+                "no Rex app is running on this machine; only a jump needs it. Read the pane with {show}, or run rexboard on the machine that has the app"
             ),
-            steps: pick_one(),
+            steps: vec![
+                "open the Rex app on this machine".to_owned(),
+                "rex client ls".to_owned(),
+            ],
         },
         Some("no_app") => Error::AmbiguousClient {
-            message: "no Rex app is connected to this host's Rex server".to_owned(),
-            steps: vec!["open the Rex app".to_owned(), "rex client ls".to_owned()],
+            message: "no Rex app is connected to this host's Rex server; open the Rex app on this machine"
+                .to_owned(),
+            steps: vec![
+                "open the Rex app on this machine".to_owned(),
+                "rex client ls".to_owned(),
+            ],
         },
         Some("no_window") => Error::RexExplained {
-            message: format!("the Rex app on this Mac has no window open; open one, then {retry}"),
+            message: format!(
+                "the Rex app on this machine has no window open; open one, then {retry}"
+            ),
             steps: vec![retry.to_owned(), "rex client ls".to_owned()],
             detail: error,
         },
         Some("not_connected") => {
             let host = text("host");
             Error::RexExplained {
-                message: format!("this Mac's Rex app is not connected to {host}"),
+                message: format!("this machine's Rex app is not connected to {host}"),
                 steps: vec![
-                    format!("open the Rex app on this Mac and check that it shows {host}"),
+                    format!("open the Rex app on this machine and check that it shows {host}"),
                     "rex client ls".to_owned(),
                 ],
-                detail: format!("no app client from this Mac's Tailscale node on {host}"),
+                detail: format!("no app client from this machine's Tailscale node on {host}"),
             }
         }
-        Some("no_client") => Error::Config(format!(
-            "{}; the app clients are: {}",
-            text("error"),
-            labels.join(", ")
-        )),
+        Some("no_client") => Error::Config(if labels.is_empty() {
+            format!("{}; no Rex app is running on this machine", text("error"))
+        } else {
+            format!(
+                "{}; the app clients are: {}",
+                text("error"),
+                labels.join(", ")
+            )
+        }),
         _ if select_timed_out(reply) => {
             let app = app_name(&error);
             let message = match waited {
@@ -354,7 +370,7 @@ fn app_name(error: &str) -> String {
     error
         .split_once(" did not answer")
         .and_then(|(head, _)| head.rsplit('"').nth(1))
-        .map_or_else(|| "this Mac".to_owned(), crate::output::clean)
+        .map_or_else(|| "this machine".to_owned(), crate::output::clean)
 }
 
 /// How a jump names its row: `session › tab › pane on host`.

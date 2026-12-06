@@ -142,6 +142,24 @@ local scenarios = {
       args = { app_client = "client:l2" },
     }
   end,
+  -- Only another machine's app is connected, and a label is given: nothing a label can name.
+  ["local-named-label-with-only-remote-apps"] = function()
+    return {
+      host = "local",
+      list = { app("client:far", "mini", "tailscale", "mini") },
+      answers = answers,
+      args = { app_client = "mini" },
+    }
+  end,
+  -- A label that matches nothing offers the labels of this machine's apps, not another's.
+  ["local-unknown-label-among-remote-apps"] = function()
+    return {
+      host = "local",
+      list = { app("client:l1", "desk", "unix"), app("client:far", "mini", "tailscale", "mini") },
+      answers = answers,
+      args = { app_client = "other" },
+    }
+  end,
   ["local-only-remote-apps"] = function()
     return {
       host = "local",

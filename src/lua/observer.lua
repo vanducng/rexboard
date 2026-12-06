@@ -54,6 +54,7 @@ end
 -- to another window or is detached; each changes the session view. So the session's blocks are
 -- compared with what was announced: a block newly placed is announced, one in another window is
 -- moved, and one no longer placed leaves the board and is announced again once it is placed.
+-- A renamed pane sends nothing else either, so a placed block's label is compared the same way.
 local function reconcile(session_id)
   for _, b in ipairs(terminal_blocks(session_id)) do
     local id, at = b.block_id, placed[b.block_id]
@@ -63,12 +64,18 @@ local function reconcile(session_id)
         emit({ type = "block_closed", session_id = session_id, block_id = id })
       end
     elseif not at then
-      placed[id] = { session = session_id, window = b.window_id }
+      placed[id] = { session = session_id, window = b.window_id, label = b.label }
       emit({ type = "block_created", session_id = session_id, window_id = b.window_id,
         block = block(rex, session_id, b) })
-    elseif at.window ~= b.window_id then
-      at.window = b.window_id
-      emit({ type = "block_moved", session_id = session_id, block_id = id, window_id = b.window_id })
+    else
+      if at.window ~= b.window_id then
+        at.window = b.window_id
+        emit({ type = "block_moved", session_id = session_id, block_id = id, window_id = b.window_id })
+      end
+      if (at.label or "") ~= (b.label or "") then
+        at.label = b.label
+        emit({ type = "label", kind = "block", session_id = session_id, id = id, label = b.label })
+      end
     end
   end
 end

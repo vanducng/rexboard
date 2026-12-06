@@ -7,7 +7,7 @@ local blocks = { { block_id = "boot", creator_name = "com.superlogical.terminal"
 rex = {
   json = {
     encode = function(line)
-      local block = line.block and line.block.block_id or line.block_id or ""
+      local block = line.block and line.block.block_id or line.block_id or line.id or ""
       return line.type .. " " .. block
     end,
   },
@@ -87,5 +87,22 @@ blocks = with(block("mv", "detached"))
 fire("session_view_changed", {})
 fire("session_view_changed", {})
 blocks = with(block("mv", "placed", "w1"))
+fire("session_view_changed", {})
+fire("session_view_changed", {})
+
+-- A pane renamed in Rex sends only a session view change, so its label is compared with the one
+-- announced: a changed or cleared label is announced once, the same one is not announced again.
+local function named(id, label)
+  local b = block(id, "placed")
+  b.label = label
+  return b
+end
+blocks = with(named("nm", "old"))
+fire("block_created", { block_id = "nm" })
+fire("session_view_changed", {})
+blocks = with(named("nm", "new"))
+fire("session_view_changed", {})
+fire("session_view_changed", {})
+blocks = with(named("nm", nil))
 fire("session_view_changed", {})
 fire("session_view_changed", {})

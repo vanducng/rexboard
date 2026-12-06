@@ -170,7 +170,7 @@ A missing value is `null`. `ids` is `[]` when empty.
 | `block_closed` | `session_id`, `block_id` | A pane closed, or was detached from its window (it comes back as `block_created` once it is placed) |
 | `window_created` | `session_id`, `window_id`, `label` | A tab opened |
 | `window_closed` | `session_id`, `window_id` | A tab closed |
-| `label` | `kind`, `session_id`, `id`, `label` | A session or tab was renamed. `kind` is `session` or `window`; `id` is that session or window id |
+| `label` | `kind`, `session_id`, `id`, `label` | A session, tab or pane was renamed. `kind` is `session`, `window` or `block`; `id` is that session, window or block id |
 | `active_window` | `session_id`, `window_id` | The focused tab changed. `window_id` is `null` when the session's last tab closed |
 | `session_created` | `session` | A session started. `session` has the same shape as one session in `snapshot`: `session_id`, `label`, and `windows` with their blocks. A pane's title and process can still be empty here; `title` and `process` lines follow |
 | `session_destroyed` | `session_id` | A session ended |
@@ -522,7 +522,7 @@ rexboard pick --status marked         # choose among the marked rows
 Each lands the Rex app on the pane, on its host, and marks it seen through serve. A jump:
 
 1. focuses the pane on the server that owns it (`session.focus_block`);
-2. asks this Mac's Rex app to select the pane's session and tab (`client.perform session.select`). On this host that is the app client named by `REX_CLIENT`, else `client` in config.toml, else the one app connected over the unix socket. On a remote host it is the app connected from this Mac's Tailscale node. Rex for Mac keeps two connections to a server for one app and only one has the window, so `rex client ls` lists the app twice with one label: that is normal. A jump asks each in turn (the one with no window answers `not_supported` at once) until one selects, and `client = "LABEL"` takes both (on the unix socket only). Any other failure, a timeout included, stops it; with no window open on any connection it fails with `REX`, `the Rex app on this Mac has no window open`.
+2. asks this machine's Rex app to select the pane's session and tab (`client.perform session.select`). On this host that is the app client named by `REX_CLIENT`, else `client` in config.toml, else the one app connected over the unix socket. On a remote host it is the app connected from this machine's Tailscale node. Rex for Mac keeps two connections to a server for one app and only one has the window, so `rex client ls` lists the app twice with one label: that is normal. A jump asks each in turn (the one with no window answers `not_supported` at once) until one selects, and `client = "LABEL"` takes both (on the unix socket only). Any other failure, a timeout included, stops it; with no window open on any connection it fails with `REX`, `the Rex app on this machine has no window open`.
 
 The app has 5 seconds to answer. When it does not, a jump to a pane on another host asks again (asking twice is safe) until the app answers or 30 seconds have passed since the jump began. Only the `session.select` call waits, and a quick answer adds no wait. On a terminal `jump` and `next` print `waiting for the Rex app on NAME…` to stderr once when they start waiting; the board, `board --once` and `pick` say it in the footer ([TUI](tui.md#keys)). A late answer is a jump like any other: the row is marked seen and the exit is 0.
 
@@ -555,7 +555,7 @@ Exit 1 is one of:
 - `NO_MARKED_ROW`: `next --marked` with no marked row (or none marked by the SOURCE given); prints `no marked row · * marks one, or see [[mark]] in config.toml`, or `no row marked by SOURCE · see rexboard ls --marked`.
 - `NO_BOARD_NUMBERS`: `jump --shown` with no resident board showing numbers; prints `no board is showing numbers · open rexboard board`.
 - `NOT_FOUND`: no such key, no pane holding mark a letter (`jump @a`), no row N (`no row N · rows 1-M on the board` for `--shown`), or for `jump -`, `no previous jump yet` or `previous pane is gone`.
-- `AMBIGUOUS_CLIENT`: no app client named, and none, or apps with a different label or version, on the unix socket; the message says which, and the next steps name each app (`open the Rex app` when there is none).
+- `AMBIGUOUS_CLIENT`: no app client is named and more than one app is on the unix socket, with a different label or version; the message lists each and the next steps name them. It is also the code when there is no app to pick: no Rex app is running on this machine. The message then says so, and that only a jump needs the app: `rexboard show KEY` reads the pane, or run rexboard on the machine that has the app. The next step is `open the Rex app on this machine`. An app connected from another machine is never offered, because a label names this machine's apps only.
 - `CONFIG`: config.toml cannot be read or has an unknown key, or `client` names no app.
 - `REX`: a step in Rex failed; the message names it.
 
