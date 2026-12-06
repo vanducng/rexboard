@@ -124,6 +124,16 @@ local scenarios = {
       args = { app_client = "desk" },
     }
   end,
+  -- A label names this Mac's app only: another machine's app of the same label is never asked.
+  ["local-named-label-on-another-machine"] = function()
+    answers["client:l1"] = DECLINE
+    return {
+      host = "local",
+      list = { app("client:l1", "desk", "unix"), app("client:far", "desk", "tailscale", "far") },
+      answers = answers,
+      args = { app_client = "desk" },
+    }
+  end,
   ["local-named-by-id"] = function()
     return {
       host = "local",
@@ -184,7 +194,13 @@ local tried = table.concat(performed, ",")
 if result.ok then
   print("ok performed=" .. tried)
 elseif result.code then
-  print("code=" .. result.code .. " labels=" .. table.concat(result.labels or {}, ","))
+  local out = "code=" .. result.code
+  if result.labels then out = out .. " labels=" .. table.concat(result.labels, ",") end
+  if result.apps then out = out .. " apps=" .. table.concat(result.apps, ",") end
+  if tried ~= "" then out = out .. " performed=" .. tried end
+  if result.error then out = out .. " error=" .. result.error end
+  if result.host then out = out .. " host=" .. result.host end
+  print(out)
 else
   print("step=" .. tostring(result.step) .. " performed=" .. tried .. " error=" .. tostring(result.error))
 end

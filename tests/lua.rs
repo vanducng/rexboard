@@ -340,8 +340,8 @@ fn a_jump_to_another_host_tries_each_connection_of_the_app_until_one_has_the_win
 fn a_jump_to_another_host_fails_with_the_apps_reason_when_no_connection_can_select() {
     let none = jump("remote-none-has-a-window");
     assert!(
-        none.starts_with("step=session.select performed=r1:declined,r2:declined error="),
-        "{none}"
+        none.starts_with("code=no_window performed=r1:declined,r2:declined error="),
+        "a code the caller can explain, not Rex's sentence alone: {none}"
     );
     assert!(none.contains("Rex has no window to act in"), "{none}");
     let slow = jump("remote-first-times-out");
@@ -350,9 +350,9 @@ fn a_jump_to_another_host_fails_with_the_apps_reason_when_no_connection_can_sele
         "a slow connection is reported, and the others are not asked: {slow}"
     );
     assert!(slow.contains("code=timeout"), "{slow}");
-    assert!(
-        jump("remote-no-app-from-this-node")
-            .contains("this Mac's Rex app is not connected to mini")
+    assert_eq!(
+        jump("remote-no-app-from-this-node"),
+        "code=not_connected host=mini"
     );
 }
 
@@ -374,12 +374,12 @@ fn a_jump_on_this_host_treats_the_connections_of_one_app_as_one_app() {
 fn different_apps_on_the_unix_socket_are_still_ambiguous_until_one_is_named() {
     assert_eq!(
         jump("local-two-different-apps"),
-        "code=ambiguous_client labels=desk,spare"
+        "code=ambiguous_client labels=desk,spare apps=desk 1.0.0,spare 1.0.0"
     );
     assert_eq!(
         jump("local-two-versions"),
-        "code=ambiguous_client labels=desk,desk",
-        "one label at two versions is two apps"
+        "code=ambiguous_client labels=desk apps=desk 1.0.0,desk 1.1.0",
+        "one label at two versions is two apps, and each is listed once with its version"
     );
     assert_eq!(
         jump("local-only-remote-apps"),
@@ -391,4 +391,13 @@ fn different_apps_on_the_unix_socket_are_still_ambiguous_until_one_is_named() {
         "a label names an app, whatever number of connections it holds"
     );
     assert_eq!(jump("local-named-by-id"), "ok performed=l2:ok");
+}
+
+#[test]
+fn a_label_names_this_macs_app_and_never_another_machines_of_the_same_label() {
+    assert_eq!(
+        jump("local-named-label-on-another-machine"),
+        "code=no_window performed=l1:declined error=stream response \"control-1\" failed: Rex has no window to act in. (status=400 code=not_supported)",
+        "a label takes this Mac's connections only; another machine's app of that label is not asked"
+    );
 }
