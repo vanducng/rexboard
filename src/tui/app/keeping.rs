@@ -233,7 +233,7 @@ impl App {
             return;
         }
         if !self.keep_every && !self.view_has_keeps() {
-            self.say("nothing is kept in this view; press + on a group to keep it");
+            self.say(self.kept_elsewhere());
             return;
         }
         self.keep.only = !self.keep.only;
@@ -242,6 +242,43 @@ impl App {
         } else {
             "all groups"
         });
+    }
+
+    /// Where the keeps are, when this view has none. Nothing kept anywhere keeps the short line.
+    fn kept_elsewhere(&self) -> String {
+        let current = self.view.group_by.map(|key| key.grouping());
+        let views = self.views();
+        let mut named: Vec<(usize, String)> = self
+            .keep
+            .groups
+            .iter()
+            .filter(|(grouping, labels)| {
+                !labels.is_empty()
+                    && self.key_of(grouping).is_some()
+                    && current.as_deref() != Some(grouping.as_str())
+            })
+            .map(|(grouping, labels)| {
+                let at = views
+                    .iter()
+                    .position(|view| view.group_by.map(Key::grouping).as_deref() == Some(grouping))
+                    .unwrap_or(usize::MAX);
+                let name = self.grouping_name(grouping);
+                let field = grouping.starts_with("field:");
+                let n = labels.len();
+                let verb = if n == 1 { "is" } else { "are" };
+                let counted = plural_kept(n, &name, field);
+                (at, format!("{counted} {verb} kept in the {name} view"))
+            })
+            .collect();
+        named.sort();
+        let where_: Vec<String> = named.into_iter().map(|(_, line)| line).collect();
+        if where_.is_empty() {
+            return "nothing kept · + keeps the selected row's group".to_owned();
+        }
+        format!(
+            "nothing is kept in this view; {}; press + on a group to keep it",
+            where_.join(", ")
+        )
     }
 
     /// `:unkeep`: drops every kept group, one that is not on the board included.
@@ -257,6 +294,19 @@ impl App {
             self.say(format!("dropped {dropped} kept {groups}"));
         }
         self.keep_selection_visible();
+    }
+}
+
+/// `1 host`, `3 sessions`, `2 statuses`. A field name takes `s` unless it already ends in one.
+fn plural_kept(n: usize, noun: &str, field: bool) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else if field {
+        format!("{n} {noun}{}", if noun.ends_with('s') { "" } else { "s" })
+    } else if noun.ends_with(['s', 'x']) {
+        format!("{n} {noun}es")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
