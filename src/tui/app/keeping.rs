@@ -478,4 +478,75 @@ mod tests {
         );
         assert!(app.kept_groupings().is_empty());
     }
+
+    #[test]
+    fn only_kept_in_the_rig_view_shows_every_kept_rig_and_leaves_other_groupings_saved() {
+        let mut app = fleet();
+        let rig = Field {
+            id: "fake.rig".into(),
+            name: "rig".into(),
+            title: "Rig".into(),
+            icon: None,
+            extension_icon: None,
+            width: None,
+        };
+        let project = Field {
+            id: "fake.project".into(),
+            name: "project".into(),
+            title: "Project".into(),
+            icon: None,
+            extension_icon: None,
+            width: None,
+        };
+        app.set_extensions(vec![rig, project], Default::default());
+        let mut rows = app.rows.clone();
+        let rigs = ["alpha", "beta", "gamma", "other", "alpha", "beta", "delta"];
+        let projects = ["board", "other", "other", "other", "other", "other", "board"];
+        for (row, (rig, project)) in rows.iter_mut().zip(rigs.into_iter().zip(projects)) {
+            row.ext.insert("fake.rig".into(), rig.into());
+            row.ext.insert("fake.project".into(), project.into());
+        }
+        app.set_rows(rows, app.hosts.clone());
+        for key in ["studio/api-1", "studio/api-2", "studio/web-1"] {
+            keep_in(&mut app, "rig", key);
+        }
+        keep_in(&mut app, "project", "studio/api-1");
+        keep_in(&mut app, "session", "studio/api-1");
+        in_view(&mut app, "rig");
+        typed(&mut app, "f+");
+        let kept_rigs = [
+            "mini/api-1",
+            "mini/web-1",
+            "studio/api-1",
+            "studio/api-2",
+            "studio/web-1",
+        ];
+        assert_eq!(
+            rows_shown(&app), kept_rigs,
+            "three kept rigs, not the one row every grouping agrees on"
+        );
+        assert!(app.keep.has("field:fake.project", "board"));
+        assert!(app.keep.has("session", "api@studio"));
+        assert_eq!(app.kept_groupings(), [("rig".to_owned(), 3, true)]);
+        in_view(&mut app, "project");
+        assert_eq!(rows_shown(&app), ["mini/ops-1", "studio/api-1"]);
+        assert!(app.keep.only);
+        in_view(&mut app, "status");
+        assert_eq!(rows_shown(&app).len(), 7, "status has no keeps of its own");
+        typed(&mut app, "f+");
+        assert!(
+            app.keep.only,
+            "f+ in a view with nothing kept changes nothing"
+        );
+        assert_eq!(
+            app.toast(),
+            Some("nothing is kept in this view; press + on a group to keep it")
+        );
+        in_view(&mut app, "table");
+        typed(&mut app, "f+");
+        assert!(app.keep.only);
+        assert_eq!(rows_shown(&app).len(), 7);
+        in_view(&mut app, "rig");
+        assert_eq!(rows_shown(&app), kept_rigs, "the rig keeps apply again");
+    }
 }
