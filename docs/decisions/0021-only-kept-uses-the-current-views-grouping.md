@@ -9,7 +9,7 @@
 ## Decision
 
 - **The current view only.** While only-kept is on, a row shows when its group is kept in the current view's grouping. Sets kept under other groupings stay saved and apply again when that view is current. The top bar names that grouping's count (`only 6 rigs`), not the sum across views.
-- **A view with nothing kept of its own.** `f+` there says that nothing is kept in this view, and, when other views hold keeps, where they are (`nothing is kept in this view; 3 sessions are kept in the session view; press + on a group to keep it`). With nothing kept anywhere it says how to keep a group. It does not turn the switch and does not borrow another view's set. Borrowing is the bug: a view you have not kept anything in should show all its rows. The `table` view is the same case, since it has no groups.
+- **A view with nothing kept of its own.** `f+` there says that nothing is kept in this view, then how to keep a group, then where the other keeps are (`nothing is kept in this view; press + on a group to keep it · kept: 3 sessions in session`). The action comes first so a narrow footer still shows it. With nothing kept anywhere it says how to keep a group. It does not turn the switch and does not borrow another view's set. Borrowing is the bug: a view you have not kept anything in should show all its rows. The `table` view is the same case, since it has no groups.
 - **`--keep` stays and-ed.** Several `--keep` flags name the groupings on purpose, so `ls`, `board` and `pick` still and them for that run, and that run is not saved. `:unkeep` still drops every set.
 
 ## Consequences

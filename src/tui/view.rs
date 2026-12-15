@@ -279,7 +279,7 @@ fn count(n: usize, noun: &str) -> String {
 
 /// `3 sessions`, `1 host`, `2 statuses`. The built-in groupings take `es` after `s` or `x`; an
 /// extension field's name takes `s` unless it ends in one (`projects`, `tasks`).
-fn plural(n: usize, noun: &str, field: bool) -> String {
+pub(super) fn plural(n: usize, noun: &str, field: bool) -> String {
     if n == 1 {
         format!("1 {noun}")
     } else if field {

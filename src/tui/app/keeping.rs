@@ -264,10 +264,8 @@ impl App {
                     .unwrap_or(usize::MAX);
                 let name = self.grouping_name(grouping);
                 let field = grouping.starts_with("field:");
-                let n = labels.len();
-                let verb = if n == 1 { "is" } else { "are" };
-                let counted = plural_kept(n, &name, field);
-                (at, format!("{counted} {verb} kept in the {name} view"))
+                let counted = crate::tui::view::plural(labels.len(), &name, field);
+                (at, format!("{counted} in {name}"))
             })
             .collect();
         named.sort();
@@ -276,7 +274,7 @@ impl App {
             return "nothing kept · + keeps the selected row's group".to_owned();
         }
         format!(
-            "nothing is kept in this view; {}; press + on a group to keep it",
+            "nothing is kept in this view; press + on a group to keep it · kept: {}",
             where_.join(", ")
         )
     }
@@ -294,19 +292,6 @@ impl App {
             self.say(format!("dropped {dropped} kept {groups}"));
         }
         self.keep_selection_visible();
-    }
-}
-
-/// `1 host`, `3 sessions`, `2 statuses`. A field name takes `s` unless it already ends in one.
-fn plural_kept(n: usize, noun: &str, field: bool) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else if field {
-        format!("{n} {noun}{}", if noun.ends_with('s') { "" } else { "s" })
-    } else if noun.ends_with(['s', 'x']) {
-        format!("{n} {noun}es")
-    } else {
-        format!("{n} {noun}s")
     }
 }
 
