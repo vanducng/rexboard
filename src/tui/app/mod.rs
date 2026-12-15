@@ -227,6 +227,9 @@ pub struct App {
     pub keep: Keep,
     /// The `--keep` names this run opened with, matched again on each rows update.
     pub keep_flags: Vec<KeepFlag>,
+    /// `--keep` named the groups, so they stay and-ed. The board's own `f+` uses the current
+    /// view's grouping only.
+    pub keep_every: bool,
     /// A row number's first digit, when it came and whether it jumps, while a second may follow.
     pub number: Option<(usize, Instant, bool)>,
     /// The marked row the last `'` went to, and when.

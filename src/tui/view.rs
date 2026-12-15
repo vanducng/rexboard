@@ -3061,11 +3061,11 @@ mod tests {
             ),
             (
                 60,
-                "rexboard \u{b7} only permission \u{b7} 2 need you elsewhere",
+                "rexboard \u{b7} only permission \u{b7} 3 kept \u{b7} 2 need you elsewhere",
             ),
             (
                 80,
-                "rexboard \u{b7} view: session \u{b7} only permission \u{b7} only kept \u{b7} 2 need you elsewhere",
+                "rexboard \u{b7} view: session \u{b7} only permission \u{b7} 3 kept \u{b7} 2 need you elsewhere",
             ),
         ] {
             assert_eq!(top_bar(&app, width), want, "{width}");
@@ -3110,16 +3110,29 @@ mod tests {
         keep_in(&mut app, "status", "studio/api-1");
         keep_in(&mut app, "harness", "studio/api-1");
         typed(&mut app, "f+");
-        let bar = top_bar(&app, 140);
-        for want in ["1 project", "1 tasks", "1 status", "1 harness"] {
-            assert!(bar.contains(want), "{want}: {bar}");
+        for (view, want) in [
+            ("harness", "only 1 harness"),
+            ("tasks", "only 1 tasks"),
+            ("project", "only 1 project"),
+            ("status", "only 1 status"),
+        ] {
+            in_view(&mut app, view);
+            let bar = top_bar(&app, 140);
+            assert!(bar.contains(want) && !bar.contains(','), "{view}: {bar}");
         }
         keep_in(&mut app, "tasks", "studio/api-2");
         keep_in(&mut app, "project", "studio/api-2");
-        let bar = top_bar(&app, 160);
+        in_view(&mut app, "tasks");
         assert!(
-            bar.contains("2 tasks") && bar.contains("2 projects"),
-            "{bar}"
+            top_bar(&app, 160).contains("only 2 tasks"),
+            "{}",
+            top_bar(&app, 160)
+        );
+        in_view(&mut app, "project");
+        assert!(
+            top_bar(&app, 160).contains("only 2 projects"),
+            "{}",
+            top_bar(&app, 160)
         );
         assert_eq!(super::plural(2, "tasks", true), "2 tasks");
         assert_eq!(super::plural(2, "project", true), "2 projects");
@@ -3173,12 +3186,12 @@ mod tests {
         in_view(&mut one, "session");
         assert_eq!(
             top_bar(&one, 80),
-            "rexboard \u{b7} view: session \u{b7} only permission \u{b7} only kept \u{b7} 2 need you elsewhere",
-            "two groupings"
+            "rexboard \u{b7} view: session \u{b7} only permission \u{b7} 3 kept \u{b7} 2 need you elsewhere",
+            "the host keep is another view's"
         );
         let long = top_bar(&one, 120);
         assert!(
-            long.contains("only 1 host, 3 sessions \u{b7} 2 need you elsewhere"),
+            long.contains("only 3 sessions \u{b7} 2 need you elsewhere") && !long.contains("host"),
             "{long}"
         );
         let mut down = kept_sessions(Some('p'));
@@ -3195,6 +3208,7 @@ mod tests {
         let mut app = fleet();
         app.keep.add("session", "gone@studio");
         app.keep.only = true;
+        in_view(&mut app, "session");
         assert!(render(&app, 80, 30).contains("no rows in the kept groups \u{b7} f+ shows all"));
         typed(&mut app, "fw");
         let text = render(&app, 80, 30);
@@ -3216,6 +3230,7 @@ mod tests {
         press(&mut nowhere, KeyCode::Enter);
         nowhere.keep.add("session", "gone@studio");
         nowhere.keep.only = true;
+        in_view(&mut nowhere, "session");
         assert!(
             render(&nowhere, 80, 30).contains("no rows match \"zzz\" \u{b7} esc clears"),
             "the text is why nothing shows, not the kept groups"

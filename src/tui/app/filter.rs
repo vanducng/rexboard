@@ -230,33 +230,41 @@ mod tests {
     }
 
     #[test]
-    fn only_kept_shows_a_row_only_when_every_grouping_with_kept_groups_keeps_it() {
+    fn only_kept_follows_the_current_view_and_a_kept_host_does_not_narrow_the_session_view() {
         let mut app = fleet();
         keep_in(&mut app, "session", "studio/api-1");
         keep_in(&mut app, "session", "studio/web-1");
         typed(&mut app, "f+");
         let both = ["studio/api-1", "studio/api-2", "studio/web-1"];
-        for view in ["session", "status", "table", "host", "harness"] {
+        assert_eq!(rows_shown(&app), both, "the session view");
+        for view in ["status", "table", "host", "harness"] {
             in_view(&mut app, view);
-            assert_eq!(rows_shown(&app), both, "{view}");
+            assert_eq!(rows_shown(&app).len(), 7, "{view} has no keeps of its own");
         }
+        in_view(&mut app, "session");
+        assert_eq!(rows_shown(&app), both, "the session keeps apply again");
         keep_in(&mut app, "host", "studio/api-1");
-        keep_in(&mut app, "session", "mini/api-1");
+        let studio = [
+            "studio/api-1",
+            "studio/api-2",
+            "studio/docs-1",
+            "studio/web-1",
+        ];
         assert_eq!(
             rows_shown(&app),
-            both,
-            "mini's api is out: the host studio is kept too"
+            studio,
+            "the host view, not and-ed with session"
         );
-        assert_eq!(
-            app.kept_groupings(),
-            [
-                ("host".to_owned(), 1, false),
-                ("session".to_owned(), 3, false)
-            ]
-        );
+        assert!(app.keep.has("session", "api@studio"));
+        assert_eq!(app.kept_groupings(), [("host".to_owned(), 1, false)]);
+        in_view(&mut app, "session");
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('+'));
         assert_eq!(rows_shown(&app).len(), 7, "f+ again shows all");
+        assert!(
+            app.keep.has("host", "studio"),
+            "turning it off drops nothing"
+        );
     }
 
     #[test]

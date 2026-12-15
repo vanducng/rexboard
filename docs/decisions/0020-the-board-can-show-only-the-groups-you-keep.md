@@ -1,6 +1,6 @@
 # 20. The board can show only the groups you keep
 
-**Status:** Accepted, 2026-11-22
+**Status:** Accepted, 2026-11-22. The rule that only-kept ands every grouping is superseded by [21](0021-only-kept-uses-the-current-views-grouping.md), 2026-12-15. The rest stands.
 
 ## Context
 

@@ -65,10 +65,23 @@ impl App {
         }
     }
 
-    /// Whether the row's group is kept in every grouping that has kept groups, whether or not
-    /// only-kept is on. A grouping whose field no extension declares now says nothing.
+    /// Whether the row passes the kept groups, whether or not only-kept is on. `f+` looks at
+    /// the current view's grouping only, so a view with none of its own keeps every row.
+    /// `--keep` names its groupings, and those stay and-ed. A grouping whose field no extension
+    /// declares now says nothing.
     pub(super) fn in_kept(&self, row: &Row) -> bool {
-        self.keep.groups.iter().all(|(grouping, labels)| {
+        let named: Vec<String> = if self.keep_every {
+            self.keep.groups.keys().cloned().collect()
+        } else {
+            match self.view.group_by {
+                Some(key) => vec![key.grouping()],
+                None => return true,
+            }
+        };
+        named.iter().all(|grouping| {
+            let Some(labels) = self.keep.groups.get(grouping) else {
+                return true;
+            };
             self.key_of(grouping)
                 .is_none_or(|key| labels.contains(&value(key, row).label()))
         })
@@ -79,10 +92,24 @@ impl App {
         !self.keep.only || self.in_kept(row)
     }
 
-    /// Whether only-kept is on and some group is kept in a grouping that resolves now, so it
-    /// narrows the list.
+    /// Whether only-kept is on and the groupings it uses now have kept groups, so it narrows
+    /// the list. That is the current view, or every named grouping when `--keep` set them.
     pub fn only_kept(&self) -> bool {
-        self.keep.only && self.keep.groups.keys().any(|g| self.key_of(g).is_some())
+        self.keep.only && self.kept_groupings().iter().any(|(_, count, _)| *count > 0)
+    }
+
+    /// The current view's grouping has kept groups that resolve now.
+    fn view_has_keeps(&self) -> bool {
+        let Some(key) = self.view.group_by else {
+            return false;
+        };
+        let grouping = key.grouping();
+        self.key_of(&grouping).is_some()
+            && self
+                .keep
+                .groups
+                .get(&grouping)
+                .is_some_and(|labels| !labels.is_empty())
     }
 
     /// Whether `bucket`, a group of the current view, is kept.
@@ -92,7 +119,7 @@ impl App {
 
     /// The rows the `/` text keeps that are in the kept groups, for `f`'s footer.
     pub fn kept_count(&self) -> usize {
-        if self.keep.groups.is_empty() {
+        if self.keep.groups.is_empty() || (!self.keep_every && !self.view_has_keeps()) {
             return 0;
         }
         (self.rows.iter())
@@ -119,15 +146,16 @@ impl App {
             })
     }
 
-    /// Each grouping with kept groups that resolves now, in the order of the views, with how many
-    /// are kept, and whether the grouping is an extension field's.
+    /// Each grouping with kept groups that narrows the list now, in the order of the views, with
+    /// how many are kept, and whether the grouping is an extension field's. `f+` names the
+    /// current view only; `--keep` names every grouping it set.
     pub fn kept_groupings(&self) -> Vec<(String, usize, bool)> {
         let views = self.views();
         let mut named: Vec<(usize, String, usize, bool)> = self
             .keep
             .groups
             .iter()
-            .filter(|(grouping, _)| self.key_of(grouping).is_some())
+            .filter(|(grouping, _)| self.grouping_narrows(grouping))
             .map(|(grouping, labels)| {
                 let at = views
                     .iter()
@@ -146,6 +174,14 @@ impl App {
             .into_iter()
             .map(|(_, name, n, field)| (name, n, field))
             .collect()
+    }
+
+    /// Whether `grouping` is one only-kept uses now, and its field still resolves.
+    fn grouping_narrows(&self, grouping: &str) -> bool {
+        if self.key_of(grouping).is_none() {
+            return false;
+        }
+        self.keep_every || self.view.group_by.map(|key| key.grouping()) == Some(grouping.to_owned())
     }
 
     /// What a grouping is called: its view's name, or a field's.
@@ -189,10 +225,15 @@ impl App {
         self.keep_selection_visible();
     }
 
-    /// `f+`: only the kept groups show, or all of them again.
+    /// `f+`: only the kept groups of this view show, or all of them again. A view with none of
+    /// its own keeps says so and changes nothing, so another view's set is not borrowed.
     pub(super) fn toggle_only_kept(&mut self) {
-        if !self.keep.only && self.keep.groups.is_empty() {
+        if self.keep.groups.is_empty() {
             self.say("nothing kept · + keeps the selected row's group");
+            return;
+        }
+        if !self.keep_every && !self.view_has_keeps() {
+            self.say("nothing is kept in this view; press + on a group to keep it");
             return;
         }
         self.keep.only = !self.keep.only;
@@ -208,6 +249,7 @@ impl App {
         let was = self.keep.only;
         let dropped = self.keep.clear();
         self.keep_flags.clear();
+        self.keep_every = false;
         let groups = if dropped == 1 { "group" } else { "groups" };
         if dropped == 0 && !was {
             self.say("no kept groups");
@@ -501,7 +543,9 @@ mod tests {
         app.set_extensions(vec![rig, project], Default::default());
         let mut rows = app.rows.clone();
         let rigs = ["alpha", "beta", "gamma", "other", "alpha", "beta", "delta"];
-        let projects = ["board", "other", "other", "other", "other", "other", "board"];
+        let projects = [
+            "board", "other", "other", "other", "other", "other", "board",
+        ];
         for (row, (rig, project)) in rows.iter_mut().zip(rigs.into_iter().zip(projects)) {
             row.ext.insert("fake.rig".into(), rig.into());
             row.ext.insert("fake.project".into(), project.into());
@@ -522,7 +566,8 @@ mod tests {
             "studio/web-1",
         ];
         assert_eq!(
-            rows_shown(&app), kept_rigs,
+            rows_shown(&app),
+            kept_rigs,
             "three kept rigs, not the one row every grouping agrees on"
         );
         assert!(app.keep.has("field:fake.project", "board"));

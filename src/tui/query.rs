@@ -144,6 +144,7 @@ fn keep_only(app: &mut App, kept: &[(Key, String)]) {
         only: true,
         ..Keep::default()
     };
+    app.keep_every = true;
     for (key, group) in kept {
         app.keep.add(&key.grouping(), group);
     }
@@ -551,9 +552,18 @@ mod tests {
             .map(|row| row.key)
             .collect();
         got.sort();
+        assert_eq!(
+            got,
+            ["studio/api-1", "studio/api-2"],
+            "--keep ands the groupings it names"
+        );
         in_view(&mut board, "session");
-        assert_eq!(got, rows_shown(&board));
-        assert_eq!(got, ["studio/api-1", "studio/api-2"]);
+        assert_eq!(
+            rows_shown(&board),
+            ["mini/api-1", "studio/api-1", "studio/api-2"],
+            "the board follows the session view, and the host keep stays saved"
+        );
+        assert!(board.keep.has("host", "studio"));
         let bad = ["session=api@studio".to_owned(), "nope=x".to_owned()];
         let query = Query {
             keep: &bad,
