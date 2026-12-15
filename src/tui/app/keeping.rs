@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(
             app.toast(),
             Some(
-                "nothing is kept in this view; 1 session is kept in the session view, 3 rigs are kept in the rig view, 1 project is kept in the project view; press + on a group to keep it"
+                "nothing is kept in this view; press + on a group to keep it · kept: 1 session in session, 3 rigs in rig, 1 project in project"
             ),
             "f+ names the views that do hold keeps"
         );
