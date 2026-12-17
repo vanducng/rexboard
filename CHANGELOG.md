@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.37.1](https://github.com/vanducng/rexboard/compare/v0.37.0...v0.37.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **board:** only-kept follows the current view ([#189](https://github.com/vanducng/rexboard/issues/189)) ([3ed6695](https://github.com/vanducng/rexboard/commit/3ed669503afe776f0585db1816fb31c5146c67d7))
+* **observer:** drop a pane once it leaves the session's blocks ([#191](https://github.com/vanducng/rexboard/issues/191)) ([fa9d28a](https://github.com/vanducng/rexboard/commit/fa9d28acd7fb8e980b733fb60e048cf75bc6fb2b))
+
 ## [0.37.0](https://github.com/vanducng/rexboard/compare/v0.36.1...v0.37.0) (2026-12-06)
 
 
