@@ -145,6 +145,8 @@ serve scans `usage/` every 2 s off the reducer thread. It reads a file again onl
 
 serve reads `favorites.json` again before each change and applies the one change. An entry unseen for 30 days goes at the next save, and serve refreshes `seen` on each rescan for the panes on the board, writing at most once a day. A file it cannot read means no favorites and is never overwritten.
 
+Two more hold `restart.lock` besides the command in the table: a board that starts serve after a crash, until that serve has `serve.lock`, for 2 s at most and only while the board is open; and `serve --stop`, which waits up to 3 s for it before it looks for a serve to stop.
+
 On start, serve takes the lock, removes a stale socket, then stops observers a dead serve left behind. A recorded pid is stopped only if it is still its own process group, its parent is init or the recorded serve, and its command is the recorded `rex` running `do - --all --fail-fast`. Anything else is skipped and logged, because the pid may now belong to another program.
 
 ## Protocol
