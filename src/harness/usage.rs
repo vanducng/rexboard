@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::state::create_dir;
+use crate::state::create_private_dir;
 
 /// A file no live pane names is removed once it is this old; younger, its pane may not be on
 /// the board yet.
@@ -234,7 +234,7 @@ const LOCK_WAIT: Duration = Duration::from_millis(200);
 impl PaneLock {
     fn take(state: &Path, key: &str, wait: Duration) -> Option<Self> {
         let path = lock_path(state, key);
-        create_dir(path.parent()?).ok()?;
+        create_private_dir(path.parent()?).ok()?;
         let deadline = std::time::Instant::now() + wait;
         loop {
             let file = std::fs::OpenOptions::new()
@@ -430,7 +430,7 @@ pub fn write(
     now: DateTime<Utc>,
 ) -> std::io::Result<()> {
     let dir = dir(state);
-    create_dir(&dir)?;
+    create_private_dir(&dir)?;
     let sidecar = Sidecar {
         key: key.to_owned(),
         ts: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::board::Row;
-use crate::state::create_dir;
+use crate::state::create_private_dir;
 
 /// What a row's `marked_by` says when the user marked it.
 pub const FAVORITE: &str = "favorite";
@@ -165,7 +165,7 @@ pub(crate) fn save(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     text.push('\n');
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    create_dir(parent)?;
+    create_private_dir(parent)?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut out = fs::OpenOptions::new()
         .write(true)

@@ -322,20 +322,14 @@ pub(super) fn board_json() -> Option<std::path::PathBuf> {
     Paths::find().ok().map(|paths| paths.dir.join("board.json"))
 }
 
-/// How often a board without serve looks for one that is running, which is one connect.
 const JOIN_EVERY: Duration = Duration::from_millis(500);
-/// The wait before a crashed serve is started again: this, doubled after each failure up to
-/// RETRY_MAX.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(300);
-/// A serve that has given rows for this long works, so its next crash is a first one.
 const SETTLED: Duration = Duration::from_secs(60);
 
-/// When a board that lost serve may start one again.
 struct Retry {
     failures: u32,
-    /// This board has counted the serve now starting or running, so its death adds no failure.
-    counted: bool,
+    counted_this_serve: bool,
     at: Instant,
 }
 
@@ -343,7 +337,7 @@ impl Retry {
     fn new(now: Instant) -> Self {
         Self {
             failures: 0,
-            counted: false,
+            counted_this_serve: false,
             at: now + RETRY_FIRST,
         }
     }
@@ -352,24 +346,22 @@ impl Retry {
         now >= self.at
     }
 
-    /// A start was tried, or a serve that runs refused this board.
     fn tried(&mut self, now: Instant) {
         self.failures += 1;
-        self.counted = true;
+        self.counted_this_serve = true;
         self.wait(now);
     }
 
-    /// Serve went away `up` after its first rows, or without any. Every board counts the death,
-    /// whoever started that serve, so several boards wait as long as one.
+    /// Every board counts the death, whoever started that serve, so they stay in step.
     fn lost(&mut self, now: Instant, up: Duration) {
         if up >= SETTLED {
             *self = Self::new(now);
             return;
         }
-        if !self.counted {
+        if !self.counted_this_serve {
             self.failures += 1;
         }
-        self.counted = false;
+        self.counted_this_serve = false;
         self.wait(now);
     }
 
@@ -379,8 +371,7 @@ impl Retry {
     }
 }
 
-/// Starts a subscriber thread. A newer `listen` makes the older one stop at its next tick. When
-/// serve goes away the thread joins the next one that runs, and starts one only after a crash.
+/// Starts a subscriber thread. A newer `listen` makes the older one stop at its next tick.
 pub(super) fn listen(tx: &Sender<Msg>, generation: &Arc<AtomicU64>) {
     let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (tx, generation) = (tx.clone(), generation.clone());
@@ -438,10 +429,9 @@ pub(super) fn listen(tx: &Sender<Msg>, generation: &Arc<AtomicU64>) {
                 }
                 continue;
             }
-            let refused = first_rows.is_none() && joined.as_ref().is_err_and(refuses);
+            let refused = first_rows.is_none() && joined.as_ref().is_err_and(serve_refused_board);
             let why = gone(joined.err());
             if refused {
-                // It runs, and the next try can only say the same.
                 retry.tried(now);
                 join_at = retry.at;
             } else {
@@ -457,13 +447,11 @@ pub(super) fn listen(tx: &Sender<Msg>, generation: &Arc<AtomicU64>) {
 
 const STOPPED: &str = "serve stopped";
 
-/// Whether a serve that runs turned the board away, rather than dying on it.
-fn refuses(err: &Error) -> bool {
+fn serve_refused_board(err: &Error) -> bool {
     !matches!(err, Error::Serve { message, .. }
         if message == STOPPED || message.starts_with("serve went away"))
 }
 
-/// Why a subscription ended, for the board.
 fn gone(err: Option<Error>) -> String {
     match err {
         Some(Error::Serve { message, .. }) if message == STOPPED => message,
@@ -652,15 +640,15 @@ mod tests {
 
     #[test]
     fn a_serve_that_dies_on_the_board_does_not_refuse_it() {
-        assert!(!refuses(&Error::serve(STOPPED)));
-        assert!(!refuses(&Error::serve(
+        assert!(!serve_refused_board(&Error::serve(STOPPED)));
+        assert!(!serve_refused_board(&Error::serve(
             "serve went away: Connection reset by peer"
         )));
-        assert!(refuses(&Error::ContractMismatch(
+        assert!(serve_refused_board(&Error::ContractMismatch(
             "serve speaks 2".to_owned()
         )));
-        assert!(refuses(&Error::usage_with("bad request", &[])));
-        assert!(refuses(&Error::serve(
+        assert!(serve_refused_board(&Error::usage_with("bad request", &[])));
+        assert!(serve_refused_board(&Error::serve(
             "serve.sock is served by uid 1, not you (uid 2)"
         )));
     }
