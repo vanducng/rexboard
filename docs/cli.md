@@ -259,7 +259,7 @@ A lock holder that is not rexboard is left alone. The command fails with `SERVE`
 
 ### `serve --stop`
 
-It exits 0 whether or not serve was running. A serve that holds the lock but does not answer gets SIGTERM, but only when the pid in `serve.lock` is a `rexboard` process: by its executable's path, or by its process name when the path cannot be read, as on macOS once an upgrade has deleted the binary it runs. A serve that ignores SIGTERM is named with `kill -9 N` as the next step. `--stop` waits up to 5 seconds for serve's process to exit, then fails with `SERVE`.
+It exits 0 whether or not serve was running. serve then stays down until a command, or `R` on a board, starts it: an open board starts serve by itself only [after a crash](tui.md#when-serve-goes-away), and `--stop` after a crash ends that too. A serve that holds the lock but does not answer gets SIGTERM, but only when the pid in `serve.lock` is a `rexboard` process: by its executable's path, or by its process name when the path cannot be read, as on macOS once an upgrade has deleted the binary it runs. A serve that ignores SIGTERM is named with `kill -9 N && rexboard serve --stop` as the next step: a killed serve looks like a crash to an open board, and the second stop keeps it down. While a board is starting serve, `--stop` waits for that serve and then stops it. A serve that takes more than 2 seconds to start, or whose board quits meanwhile, can still come up after `--stop` has ended: run `rexboard serve --stop` again. `--stop` waits up to 5 seconds for serve's process to exit, then fails with `SERVE`.
 
 `serve --json` prints `{"ok":true,"pid":N,"already_running":BOOL,"socket":PATH}` (`pid` is `null` when unknown), and `serve --stop --json` prints `{"ok":true,"running":false}`.
 

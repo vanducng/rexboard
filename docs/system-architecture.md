@@ -61,7 +61,7 @@ Rust, under `src/`:
 | `src/board.rs` | The reducer: rows with `since`, turns, `seen` and groups, from host events and an injected clock |
 | `src/serve.rs` | The daemon: collectors, the reducer thread, the socket |
 | `src/state.rs` | Paths, the `flock`, `state.json`, `transitions.jsonl`, and the startup sweep |
-| `src/client.rs` | `ls`, `watch --json`, `seen` and `serve` as clients; starts serve when nothing answers, and replaces an older one |
+| `src/client.rs` | `ls`, `watch --json`, `seen` and `serve` as clients; starts serve when nothing answers, and replaces an older one. For an open board that lost serve: joins one that runs, or starts one after a crash. The board holds `restart.lock` until that serve has `serve.lock`, for 2 s at most and only while the board is open, and `serve --stop` takes it first, so a stop finds a serve on its way unless that one is slower |
 | `src/output.rs` | Text for the `ls` table and the board: labels and paths cut to fit, `#N` for twins, widths, ages |
 | `src/show.rs` | `show`, `views` and `hosts`: what the board's card, `v` and top bar show, for the CLI; `show --tail` reads the pane through the board's own tail |
 | `src/jump.rs` | `jump`, `next` and `pick`'s jump: runs `jump.lua`, then marks the row seen through serve; turns Rex's failures into plain errors |
@@ -128,7 +128,7 @@ serve uses std threads and channels, with no async runtime. Collectors, extensio
 | --- | --- |
 | `$XDG_STATE_HOME/rexboard/` (default `~/.local/state/rexboard/`) | The state dir, mode 0700, whichever command creates it. `serve.log`, `transitions.jsonl` and the files in `usage/` are created 0600. When serve starts it removes any wider permission from the dir, `usage/` and those files; a symlinked state dir keeps its mode, with a line in `serve.log` when that is wider than 0700, and the files inside are still tightened. Any other symlink and its target are left as they are. A mode serve cannot change is logged |
 | `serve.lock` | The `flock` that keeps serve to one instance, plus `{pid, rex, children}`: serve's pid, the `rex` path and its observers' pids |
-| `serve.sock`, beside `serve.lock` | The socket, mode 0600. It depends only on the state dir, not on `TMPDIR` or `XDG_RUNTIME_DIR`, so every caller finds the one serve. A path over 103 bytes fails with `SERVE` (set a shorter `XDG_STATE_HOME`). A client refuses a socket served by another uid |
+| `serve.sock`, beside `serve.lock` | The socket, mode 0600. It depends only on the state dir, not on `TMPDIR` or `XDG_RUNTIME_DIR`, so every caller finds the one serve. A path over 103 bytes fails with `SERVE` (set a shorter `XDG_STATE_HOME`). A client refuses a socket served by another uid. serve removes it before it lets `serve.lock` go, so a socket beside a free lock means that serve crashed; `serve --stop` removes that one too |
 | `restart.lock` | Held by the one command replacing an older serve, so commands that find it at once restart it only once |
 | `state.json` | `{"v":1,"panes":{KEY:{state,kind,since,since_estimated,turn_started,last_turn,seen,report:{at,msg_hash}}},"jumps":[KEY,KEY]}`, where `jumps` holds the last two jumps, older first, for `jump -`. `report` is there for a `done`, `blocked` or `error`: when Rex received it and a hash of its message, by which serve tells [a new result](cli.md#what-counts-as-a-new-result) from the same one. Written through a temp file and a rename at most once a second, and on stop. Entries for a host that has not sent its first snapshot this run are kept as loaded |
 | `transitions.jsonl` | One line per state change: `{at, host, block_id, from, to, kind}`. Over 5 MB at serve start, it moves to `transitions.jsonl.1` |
@@ -144,6 +144,8 @@ serve uses std threads and channels, with no async runtime. Collectors, extensio
 serve scans `usage/` every 2 s off the reducer thread. It reads a file again only when its modified time changes, keeps a live pane's at any age, and removes one no local pane names once it is 10 minutes old. It joins a tmux pane through its client's pid (`ps`, `tmux list-clients`; the client is the pane's foreground process, or the tmux child of the wrapper that is, as under an `sh -c ... tmux attach`), and counts every pane on those tmux servers as live (`tmux list-panes -a`). [Usage on every host](agent-status.md#usage-on-every-host) says how the figures reach another host.
 
 serve reads `favorites.json` again before each change and applies the one change. An entry unseen for 30 days goes at the next save, and serve refreshes `seen` on each rescan for the panes on the board, writing at most once a day. A file it cannot read means no favorites and is never overwritten.
+
+Two more hold `restart.lock` besides the command in the table: a board that starts serve after a crash, until that serve has `serve.lock`, for 2 s at most and only while the board is open; and `serve --stop`, which waits up to 3 s for it before it looks for a serve to stop.
 
 On start, serve takes the lock, removes a stale socket, then stops observers a dead serve left behind. A recorded pid is stopped only if it is still its own process group, its parent is init or the recorded serve, and its command is the recorded `rex` running `do - --all --fail-fast`. Anything else is skipped and logged, because the pid may now belong to another program.
 

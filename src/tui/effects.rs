@@ -322,31 +322,154 @@ pub(super) fn board_json() -> Option<std::path::PathBuf> {
     Paths::find().ok().map(|paths| paths.dir.join("board.json"))
 }
 
-/// Starts a subscriber thread. A newer `listen` makes the older one stop at its next tick.
+/// How often a board without serve looks for one that is running, which is one connect.
+const JOIN_EVERY: Duration = Duration::from_millis(500);
+/// The wait before a crashed serve is started again: this, doubled after each failure up to
+/// RETRY_MAX.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// A serve that has given rows for this long works, so its next crash is a first one.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// When a board that lost serve may start one again.
+struct Retry {
+    failures: u32,
+    /// This board has counted the serve now starting or running, so its death adds no failure.
+    counted: bool,
+    at: Instant,
+}
+
+impl Retry {
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            counted: false,
+            at: now + RETRY_FIRST,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now >= self.at
+    }
+
+    /// A start was tried, or a serve that runs refused this board.
+    fn tried(&mut self, now: Instant) {
+        self.failures += 1;
+        self.counted = true;
+        self.wait(now);
+    }
+
+    /// Serve went away `up` after its first rows, or without any. Every board counts the death,
+    /// whoever started that serve, so several boards wait as long as one.
+    fn lost(&mut self, now: Instant, up: Duration) {
+        if up >= SETTLED {
+            *self = Self::new(now);
+            return;
+        }
+        if !self.counted {
+            self.failures += 1;
+        }
+        self.counted = false;
+        self.wait(now);
+    }
+
+    fn wait(&mut self, now: Instant) {
+        let doubled = RETRY_FIRST.saturating_mul(1 << self.failures.min(16));
+        self.at = now + doubled.min(RETRY_MAX);
+    }
+}
+
+/// Starts a subscriber thread. A newer `listen` makes the older one stop at its next tick. When
+/// serve goes away the thread joins the next one that runs, and starts one only after a crash.
 pub(super) fn listen(tx: &Sender<Msg>, generation: &Arc<AtomicU64>) {
     let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (tx, generation) = (tx.clone(), generation.clone());
     thread::spawn(move || {
         let current = || generation.load(Ordering::SeqCst) == mine;
-        let result = client::subscribe(|rows| {
+        let show = |rows: Option<Rows>| {
             if let Some(rows) = rows
                 && (!current() || tx.send(Msg::Rows(rows)).is_err())
             {
                 return false;
             }
             current()
-        });
-        if current() {
-            let why = match result {
-                Err(Error::Serve { message, .. }) if message == "serve stopped" => {
-                    "serve stopped".to_owned()
+        };
+        let result = client::subscribe(show);
+        if !current() {
+            return;
+        }
+        let mut said = gone(result.err());
+        let _ = tx.send(Msg::Gone(said.clone()));
+        let mut retry = Retry::new(Instant::now());
+        let mut join_at = Instant::now();
+        let mut start_failed = false;
+        loop {
+            thread::sleep(JOIN_EVERY);
+            if !current() {
+                return;
+            }
+            if Instant::now() < join_at {
+                continue;
+            }
+            let mut first_rows = None;
+            let joined = client::join(|rows| {
+                if rows.is_some() {
+                    first_rows.get_or_insert_with(Instant::now);
                 }
-                Err(err) => format!("serve: {err}"),
-                Ok(()) => "serve stopped".to_owned(),
-            };
-            let _ = tx.send(Msg::Gone(why));
+                show(rows)
+            });
+            if !current() {
+                return;
+            }
+            let now = Instant::now();
+            if matches!(joined, Ok(false)) {
+                if !retry.due(now) {
+                    continue;
+                }
+                match client::restart_crashed(current) {
+                    Ok(false) => {}
+                    Ok(true) => retry.tried(now),
+                    Err(err) => {
+                        retry.tried(now);
+                        if !std::mem::replace(&mut start_failed, true) {
+                            let _ = tx.send(Msg::Say(format!("could not restart serve: {err}")));
+                        }
+                    }
+                }
+                continue;
+            }
+            let refused = first_rows.is_none() && joined.as_ref().is_err_and(refuses);
+            let why = gone(joined.err());
+            if refused {
+                // It runs, and the next try can only say the same.
+                retry.tried(now);
+                join_at = retry.at;
+            } else {
+                retry.lost(now, first_rows.map_or(Duration::ZERO, |at| now - at));
+            }
+            if first_rows.is_some() || refused && why != said {
+                let _ = tx.send(Msg::Gone(why.clone()));
+            }
+            said = why;
         }
     });
+}
+
+const STOPPED: &str = "serve stopped";
+
+/// Whether a serve that runs turned the board away, rather than dying on it.
+fn refuses(err: &Error) -> bool {
+    !matches!(err, Error::Serve { message, .. }
+        if message == STOPPED || message.starts_with("serve went away"))
+}
+
+/// Why a subscription ended, for the board.
+fn gone(err: Option<Error>) -> String {
+    match err {
+        Some(Error::Serve { message, .. }) if message == STOPPED => message,
+        Some(err) => format!("serve: {err}"),
+        None => STOPPED.to_owned(),
+    }
 }
 
 /// What a peek shows: the pane's last lines, or why there are none. None when a newer peek
@@ -479,6 +602,84 @@ fn seen_message(label: &str, state: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_serve_that_keeps_dying_is_started_less_and_less_often() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut retry = Retry::new(now);
+        let mut waits = Vec::new();
+        for _ in 0..11 {
+            waits.push((retry.at - now).as_secs());
+            assert!(!retry.due(retry.at - Duration::from_millis(1)));
+            now = retry.at;
+            assert!(retry.due(now));
+            retry.tried(now);
+            now += Duration::from_millis(700);
+            retry.lost(now, Duration::from_millis(200));
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+    }
+
+    #[test]
+    fn starts_that_fail_outright_space_out_the_same_way() {
+        let mut now = Instant::now();
+        let mut retry = Retry::new(now);
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            waits.push((retry.at - now).as_secs());
+            now = retry.at;
+            retry.tried(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn a_board_that_only_joins_waits_as_long_as_the_one_that_starts() {
+        let now = Instant::now();
+        let (mut starts, mut joins) = (Retry::new(now), Retry::new(now));
+        for _ in 0..5 {
+            starts.tried(now);
+            starts.lost(now, secs(5));
+            joins.lost(now, secs(5));
+            assert_eq!(starts.at, joins.at);
+        }
+    }
+
+    #[test]
+    fn a_serve_that_dies_on_the_board_does_not_refuse_it() {
+        assert!(!refuses(&Error::serve(STOPPED)));
+        assert!(!refuses(&Error::serve(
+            "serve went away: Connection reset by peer"
+        )));
+        assert!(refuses(&Error::ContractMismatch(
+            "serve speaks 2".to_owned()
+        )));
+        assert!(refuses(&Error::usage_with("bad request", &[])));
+        assert!(refuses(&Error::serve(
+            "serve.sock is served by uid 1, not you (uid 2)"
+        )));
+    }
+
+    #[test]
+    fn only_a_serve_that_gave_rows_for_a_minute_resets_the_wait() {
+        let now = Instant::now();
+        let wait = |up| {
+            let mut retry = Retry::new(now);
+            for _ in 0..5 {
+                retry.tried(now);
+            }
+            retry.lost(now, up);
+            retry.at - now
+        };
+        assert_eq!(wait(secs(60)), secs(1));
+        assert_eq!(wait(secs(59)), secs(32));
+        assert_eq!(wait(Duration::ZERO), secs(32), "it never gave rows");
+    }
 
     #[test]
     fn the_letter_message_says_where_the_letter_came_from() {
