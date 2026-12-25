@@ -5,12 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::state::create_dir;
 
 /// A file no live pane names is removed once it is this old; younger, its pane may not be on
 /// the board yet.
@@ -231,12 +234,13 @@ const LOCK_WAIT: Duration = Duration::from_millis(200);
 impl PaneLock {
     fn take(state: &Path, key: &str, wait: Duration) -> Option<Self> {
         let path = lock_path(state, key);
-        std::fs::create_dir_all(path.parent()?).ok()?;
+        create_dir(path.parent()?).ok()?;
         let deadline = std::time::Instant::now() + wait;
         loop {
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(&path)
                 .ok()?;
             if flock(&file) && same_file(&file, &path) {
@@ -426,7 +430,7 @@ pub fn write(
     now: DateTime<Utc>,
 ) -> std::io::Result<()> {
     let dir = dir(state);
-    std::fs::create_dir_all(&dir)?;
+    create_dir(&dir)?;
     let sidecar = Sidecar {
         key: key.to_owned(),
         ts: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -436,11 +440,19 @@ pub fn write(
     };
     let path = dir.join(file_name(key));
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&sidecar).map_err(std::io::Error::other)?,
-    )?;
+    let body = serde_json::to_vec(&sidecar).map_err(std::io::Error::other)?;
+    write_fresh_private(&tmp, &body)?;
     std::fs::rename(tmp, path)
+}
+
+fn write_fresh_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(body)
 }
 
 /// What one file held: its pane's key and the usage.

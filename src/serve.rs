@@ -150,6 +150,7 @@ pub fn run() -> Result<()> {
         pid: std::process::id() as i32,
         ..Record::default()
     })?;
+    paths.tighten();
     state::sweep(&previous);
     state::roll(&paths.transitions());
     let rex_path = rex::locate()?.display().to_string();
