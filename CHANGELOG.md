@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.37.2](https://github.com/vanducng/rexboard/compare/v0.37.1...v0.37.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **serve:** answer board questions after the first snapshot, not before ([#195](https://github.com/vanducng/rexboard/issues/195)) ([9911949](https://github.com/vanducng/rexboard/commit/991194922ed5c6fc11b1183ea79e7c380269d1cf))
+
 ## [0.37.1](https://github.com/vanducng/rexboard/compare/v0.37.0...v0.37.1) (2026-12-17)
 
 
