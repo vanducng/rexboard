@@ -255,7 +255,7 @@ pub(super) fn exited(pid: i32) -> bool {
     rc == 0 && unsafe { info.si_pid() } != 0
 }
 
-pub(super) fn kill_group(pid: i32) {
+pub(crate) fn kill_group(pid: i32) {
     unsafe { libc::kill(-pid, libc::SIGKILL) };
 }
 

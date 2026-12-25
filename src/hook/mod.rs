@@ -7,12 +7,14 @@ pub mod install;
 pub mod report;
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::extension::runner::kill_group;
 use crate::harness::usage::{REPORT_ID as USAGE, Usage};
 use report::{fields, osc, turn_record, wrap};
 
@@ -374,10 +376,13 @@ fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
         else {
             continue;
         };
+        // `tmux` may be a script that runs the real one as its child.
+        let end_all = |child: &Child| kill_group(child.id() as i32);
         let mut pipe = child.stdout.take()?;
         let (send, read) = std::sync::mpsc::channel();
         // Read while it runs: a pipe holds about 64 KiB, and then the writer waits.
@@ -394,7 +399,7 @@ fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 _ => {
-                    let _ = child.kill();
+                    end_all(&child);
                     let _ = child.wait();
                     return None;
                 }
@@ -404,7 +409,11 @@ fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
         let left = limit
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(500));
-        let out = read.recv_timeout(left).ok()?.ok()?;
+        let Ok(out) = read.recv_timeout(left) else {
+            end_all(&child);
+            return None;
+        };
+        let out = out.ok()?;
         let out = out.strip_suffix('\n').unwrap_or(&out).to_owned();
         return Some((status.success(), out));
     }
@@ -491,6 +500,39 @@ fn log(event: Option<&str>, pane: Option<&str>, action: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_past_its_limit_leaves_no_child_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // One that waits for its child, and one that leaves it holding the pipe.
+        for (name, then) in [("waits", "wait"), ("leaves", "exit 0")] {
+            let (exe, pid) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.pid")),
+            );
+            let script = format!(
+                "#!/bin/sh\nsleep 30 &\necho $! >{}\n{then}\n",
+                pid.display()
+            );
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(output(&[exe.to_str().unwrap()], &[]), None, "{name}");
+            let child: i32 = std::fs::read_to_string(pid)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let runs = || unsafe { libc::kill(child, 0) == 0 };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while runs() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let left = runs();
+            unsafe { libc::kill(child, libc::SIGKILL) };
+            assert!(!left, "{name}: its child still runs");
+        }
+    }
 
     #[test]
     fn a_hook_is_quick_only_under_500_ms() {
