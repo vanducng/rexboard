@@ -634,6 +634,8 @@ impl Serve {
             ("TMPDIR", path(self.dir.path().to_owned())),
             ("REXBOARD_REX", path(fixture("fake-rex"))),
             ("FAKE_REX_LOG", path(self.log.clone())),
+            // A usage report would go to the pane the tests were started from.
+            ("REXBOARD_NO_USAGE_REPORT", "1".to_owned()),
         ]
     }
 
