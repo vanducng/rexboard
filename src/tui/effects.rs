@@ -329,7 +329,7 @@ const SETTLED: Duration = Duration::from_secs(60);
 
 struct Retry {
     failures: u32,
-    death_counted: bool,
+    counted_this_serve: bool,
     at: Instant,
 }
 
@@ -337,7 +337,7 @@ impl Retry {
     fn new(now: Instant) -> Self {
         Self {
             failures: 0,
-            death_counted: false,
+            counted_this_serve: false,
             at: now + RETRY_FIRST,
         }
     }
@@ -348,20 +348,20 @@ impl Retry {
 
     fn tried(&mut self, now: Instant) {
         self.failures += 1;
-        self.death_counted = true;
+        self.counted_this_serve = true;
         self.wait(now);
     }
 
-    /// Every board counts the death, whoever started that serve, so several wait as long as one.
+    /// Every board counts the death, whoever started that serve, so they stay in step.
     fn lost(&mut self, now: Instant, up: Duration) {
         if up >= SETTLED {
             *self = Self::new(now);
             return;
         }
-        if !self.death_counted {
+        if !self.counted_this_serve {
             self.failures += 1;
         }
-        self.death_counted = false;
+        self.counted_this_serve = false;
         self.wait(now);
     }
 
