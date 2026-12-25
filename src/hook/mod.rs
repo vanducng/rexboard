@@ -320,7 +320,11 @@ fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
         program = base(script);
     }
     match program {
-        "codex" => args.next() != Some("app-server"),
+        // Options and their values can come before the subcommand.
+        "codex" => {
+            args.find(|arg| matches!(*arg, "app-server" | "exec" | "e" | "review"))
+                != Some("app-server")
+        }
         "pi" | "grok" => true,
         _ => {
             crate::harness::by_name("claude").is_some_and(|claude| claude.is_process(program))
@@ -351,11 +355,19 @@ fn output(exes: &[&str], args: &[&str]) -> Option<String> {
         else {
             continue;
         };
+        let mut pipe = child.stdout.take()?;
+        let (send, read) = std::sync::mpsc::channel();
+        // Read while it runs: a pipe holds about 64 KiB, and then the writer waits.
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = send.send(pipe.read_to_string(&mut out).map(|_| out));
+        });
+        let limit = Duration::from_secs(2);
         let started = Instant::now();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < Duration::from_secs(2) => {
+                Ok(None) if started.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 _ => {
@@ -365,8 +377,9 @@ fn output(exes: &[&str], args: &[&str]) -> Option<String> {
                 }
             }
         };
-        let mut out = String::new();
-        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        // Its own child can hold the pipe open after it exits, so the read shares the limit.
+        let left = limit.saturating_sub(started.elapsed());
+        let out = read.recv_timeout(left).ok()?.ok()?;
         return status
             .success()
             .then(|| out.strip_suffix('\n').unwrap_or(&out).to_owned());

@@ -87,6 +87,7 @@ fn prepare_fake_tmux(
          none=${FAKE_PS_NONE:-?}\n\
          for pid; do :; done\n\
          [ -z \"${FAKE_PS_CALLS-}\" ] || echo \"$pid\" >> \"$FAKE_PS_CALLS\"\n\
+         [ -z \"${FAKE_PS_HOLD-}\" ] || sleep \"$FAKE_PS_HOLD\" &\n\
          case \"$pid\" in\n\
          999999901) echo \"999999902 $none ${FAKE_PS_PARENT:--bash}\" ;;\n\
          999999902) echo \"1 ${FAKE_PS_TTY:-$none} claude\" ;;\n\
@@ -1282,6 +1283,7 @@ fn a_run_another_program_started_leaves_the_pane_it_inherited_alone() {
     let tty = path.strip_prefix("/dev/").unwrap();
     for nested in [
         "claude -p fix",
+        "codex -c a=b exec restart the app-server",
         "/opt/claude/versions/2.1.358 -p fix",
         "pi -p",
         "node /opt/npm/bin/pi -p",
@@ -1311,6 +1313,8 @@ fn a_script_of_the_users_between_the_hook_and_its_agent_still_reports() {
         "node /opt/hooks/grok-statusline.js",
         "bash /opt/hooks/pi -p",
         "codex app-server --listen",
+        "codex -c model=x app-server",
+        "codex --config a=b --enable c app-server --listen",
     ] {
         let envs = [("FAKE_PS_PARENT", wrapper), ("FAKE_PS_TTY", tty)];
         let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
@@ -1320,6 +1324,36 @@ fn a_script_of_the_users_between_the_hook_and_its_agent_still_reports() {
             "{wrapper}"
         );
     }
+}
+
+#[test]
+fn a_parent_with_a_very_long_command_line_still_reports() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (mut master, _slave, path) = pty();
+    let tty = path.strip_prefix("/dev/").unwrap();
+    // More than a pipe holds, as `claude -p` with a large prompt has; under one env string.
+    let long = format!("python3 /opt/hooks/status.py {}", "word ".repeat(24_000));
+    let envs = [("FAKE_PS_PARENT", long.as_str()), ("FAKE_PS_TTY", tty)];
+    let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
+    assert_eq!(said, "wrote done to the Rex pane");
+    assert!(drain(&mut master).contains("]7501;app=pi:state=done:"));
+}
+
+#[test]
+fn a_process_left_holding_the_pipe_does_not_hold_the_hook() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let started = std::time::Instant::now();
+    let said = in_rex(
+        home,
+        &["hook", "pi", "Stop"],
+        "{}".into(),
+        &[("FAKE_PS_HOLD", "8")],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(6), "{took:?}");
+    assert_eq!(said, "skipped: no tty");
 }
 
 #[test]
