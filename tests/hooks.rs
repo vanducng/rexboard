@@ -98,17 +98,32 @@ fn prepare_fake_tmux(
     .map_err(|err| err.to_string())?;
     std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755))
         .map_err(|err| err.to_string())?;
-    // `display-message` gives the pane's tty, `list-panes` the rows replay reads, and any other
-    // call is logged.
+    // Runs a `;` sequence as tmux does: a trailing `;` ends a command, and a failure ends the
+    // sequence.
     std::fs::write(
         &tmux,
         "#!/bin/sh\n\
+         [ -z \"${FAKE_TMUX_STARTS-}\" ] || echo start >> \"$FAKE_TMUX_STARTS\"\n\
          [ -z \"${FAKE_TMUX_SLEEP-}\" ] || sleep \"$FAKE_TMUX_SLEEP\"\n\
-         case \"$1\" in\n\
-         display-message) echo \"$FAKE_TMUX_TTY\" ;;\n\
-         list-panes) printf '%s' \"${FAKE_TMUX_LIST-}\" ;;\n\
-         *) [ -z \"${FAKE_TMUX_CALLS-}\" ] || echo \"$@\" >> \"$FAKE_TMUX_CALLS\" ;;\n\
-         esac\n",
+         [ -z \"${FAKE_TMUX_OLD-}\" ] || case \" $* \" in *' set-option -p '*) exit 1 ;; esac\n\
+         line=\n\
+         run() {\n\
+         case \"$line\" in\n\
+         '') ;;\n\
+         'display-message '*) echo \"$FAKE_TMUX_TTY\" ;;\n\
+         'list-panes '*) printf '%s' \"${FAKE_TMUX_LIST-}\" ;;\n\
+         *) if [ -n \"${FAKE_TMUX_FAIL-}\" ]; then case \"$line\" in *\"$FAKE_TMUX_FAIL\"*) exit 1 ;; esac; fi\n\
+         [ -z \"${FAKE_TMUX_CALLS-}\" ] || printf '%s\\n' \"$line\" >> \"$FAKE_TMUX_CALLS\" ;;\n\
+         esac\n\
+         line=\n\
+         }\n\
+         for arg; do\n\
+         case \"$arg\" in\n\
+         *';') word=${arg%?}; line=\"$line${line:+${word:+ }}$word\"; run ;;\n\
+         *) line=\"$line${line:+ }$arg\" ;;\n\
+         esac\n\
+         done\n\
+         run\n",
     )
     .map_err(|err| err.to_string())?;
     std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755))
@@ -225,7 +240,7 @@ fn a_hook_in_tmux_writes_the_bridges_bytes_to_its_pane_and_keeps_them_there() {
     assert_eq!(
         calls,
         format!(
-            "set-option -p -u -t %3 @rex_ask\nset-option -p -t %3 @rex_status {}\n",
+            "set-option -p -t %3 @rex_status {}\nset-option -p -u -t %3 @rex_ask\n",
             row["fields"].as_str().unwrap()
         )
     );
@@ -239,7 +254,7 @@ fn a_hook_in_tmux_writes_the_bridges_bytes_to_its_pane_and_keeps_them_there() {
         .success();
     let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
     assert!(
-        calls.ends_with("set-option -p -u -t %3 @rex_status\n"),
+        calls.ends_with("set-option -p -u -t %3 @rex_status\nset-option -p -u -t %3 @rex_ask\n"),
         "EVENT names an event the JSON does not, and the end clears it: {calls}"
     );
 }
@@ -1429,6 +1444,216 @@ fn an_event_with_no_turn_record_does_not_look_for_a_terminal() {
     assert!(
         !home.join("ps-calls").exists(),
         "no ps for nothing to write"
+    );
+}
+
+fn run_in_tmux(home: &Path, args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> usize {
+    let starts = home.join("starts");
+    let _ = std::fs::remove_file(&starts);
+    rexboard(home)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fake_tmux_dir().display()),
+        )
+        .env("TMUX", "/tmp/tmux-501/seats,1234,0")
+        .env("TMUX_PANE", "%3")
+        .env("FAKE_TMUX_STARTS", &starts)
+        .envs(envs.iter().copied())
+        .args(args)
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .stdout("");
+    std::fs::read_to_string(&starts)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn asks_on_a_question_mark(home: &Path) {
+    let dir = home.join(".config/rexboard");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[hooks.ask]\npattern = \"?\"\n").unwrap();
+}
+
+fn codex_stop(message: &str) -> String {
+    let rollout = format!(
+        "{}/tests/fixtures/harness/usage/codex-rollout.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    json!({ "hook_event_name": "Stop", "model": "gpt-5.5-codex", "transcript_path": rollout,
+        "last_assistant_message": message })
+    .to_string()
+}
+
+#[test]
+fn a_hook_event_starts_tmux_once_and_a_stop_with_usage_twice() {
+    for (starts, args, stdin) in [
+        (1, &["hook", "claude", "PreToolUse"][..], "{}".to_owned()),
+        (1, &["hook", "claude", "UserPromptSubmit"], "{}".to_owned()),
+        (
+            1,
+            &["hook", "claude", "Stop"],
+            json!({ "last_assistant_message": "? which" }).to_string(),
+        ),
+        (1, &["hook", "claude", "SessionEnd"], "{}".to_owned()),
+        (1, &["usage", "claude"], status_line(7)),
+        (2, &["hook", "codex", "Stop"], codex_stop("done")),
+        (2, &["hook", "codex", "Stop"], codex_stop("? which")),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fake_tmux(home);
+        asks_on_a_question_mark(home);
+        assert_eq!(
+            run_in_tmux(home, args, &stdin, &[]),
+            starts,
+            "{args:?} {stdin}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_stop_sets_its_three_options_and_writes_status_before_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fake_tmux(home);
+    asks_on_a_question_mark(home);
+    run_in_tmux(
+        home,
+        &["hook", "codex", "Stop"],
+        &codex_stop("? which"),
+        &[],
+    );
+    let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+    let set: Vec<&str> = calls
+        .lines()
+        .map(|line| line.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        set,
+        [
+            "set-option -p -t %3 @rex_status app=codex",
+            "set-option -p -t %3 @rex_ask id=ask",
+            "set-option -p -t %3 @rex_usage id=usage",
+        ]
+    );
+    let written = std::fs::read_to_string(home.join("tty")).unwrap();
+    let at = |part: &str| {
+        written
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {written:?}"))
+    };
+    assert!(at("]7501;app=codex:state=blocked") < at("]7501;id=usage:app=codex"));
+    let kept: Value = serde_json::from_slice(&std::fs::read(usage_file(home)).unwrap()).unwrap();
+    assert!(!kept["sent"].is_null(), "delivered, so marked sent: {kept}");
+}
+
+#[test]
+fn an_option_tmux_will_not_set_does_not_lose_the_status() {
+    for failing in ["@rex_ask", "@rex_status", "@rex_usage"] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fake_tmux(home);
+        let starts = run_in_tmux(
+            home,
+            &["hook", "codex", "Stop"],
+            &codex_stop("done"),
+            &[("FAKE_TMUX_FAIL", failing)],
+        );
+        assert_eq!(
+            starts, 2,
+            "{failing}: the tty came with the call that failed"
+        );
+        let written = std::fs::read_to_string(home.join("tty")).unwrap();
+        assert!(
+            written.contains("]7501;app=codex:state=done"),
+            "{failing}: {written:?}"
+        );
+        assert_eq!(reported(&home.join("tty")).len(), 1, "{failing}");
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap_or_default();
+        assert_eq!(
+            calls.contains("@rex_status"),
+            failing != "@rex_status",
+            "{failing}: no other option takes the status one with it: {calls}"
+        );
+    }
+}
+
+#[test]
+fn a_tmux_that_refuses_the_whole_call_still_gets_the_status() {
+    for (args, stdin, record) in [
+        (
+            &["hook", "claude", "Stop"][..],
+            "{}".to_owned(),
+            "app=claude-code:state=done",
+        ),
+        (
+            &["usage", "claude"],
+            status_line(7),
+            "id=usage:app=claude-code",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fake_tmux(home);
+        // Before 3.0, tmux has no `set-option -p` and runs none of a sequence that names it.
+        let starts = run_in_tmux(home, args, &stdin, &[("FAKE_TMUX_OLD", "1")]);
+        let written = std::fs::read_to_string(home.join("tty")).unwrap();
+        assert!(written.contains(record), "{args:?}: {written:?}");
+        assert_eq!(starts, 2, "{args:?}: the refused call, then the tty alone");
+    }
+}
+
+#[test]
+fn a_tmux_that_does_not_answer_is_not_asked_again() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fake_tmux(home);
+    let began = std::time::Instant::now();
+    let starts = run_in_tmux(
+        home,
+        &["hook", "claude", "Stop"],
+        "{}",
+        &[("FAKE_TMUX_SLEEP", "6")],
+    );
+    assert_eq!(starts, 1);
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(std::fs::read_to_string(home.join("tty")).unwrap(), "");
+}
+
+#[test]
+fn a_message_cannot_add_a_tmux_command() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fake_tmux(home);
+    let message = "one; kill-server ;\n\"two\" 'three';";
+    let stop = json!({ "hook_event_name": "Stop", "last_assistant_message": message }).to_string();
+    run_in_tmux(home, &["hook", "codex", "Stop"], &stop, &[]);
+    let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+    let commands: Vec<Vec<&str>> = calls
+        .lines()
+        .map(|line| line.split(' ').collect())
+        .collect();
+    assert_eq!(commands.len(), 2, "{calls}");
+    assert_eq!(
+        commands[0][..5],
+        ["set-option", "-p", "-t", "%3", "@rex_status"]
+    );
+    assert_eq!(
+        commands[0].len(),
+        6,
+        "the message is one word of one command: {calls}"
+    );
+    assert_eq!(
+        commands[1][..],
+        ["set-option", "-p", "-u", "-t", "%3", "@rex_ask"]
+    );
+    let msg = commands[0][5].rsplit_once("msg=").unwrap().1;
+    assert_eq!(
+        String::from_utf8(unbase64(msg)).unwrap(),
+        "one; kill-server ; ⏎ \"two\" 'three';"
     );
 }
 
