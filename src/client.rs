@@ -364,7 +364,7 @@ fn notice(paths: &Paths, line: &str) {
         .mode(0o600)
         .open(paths.log())
     {
-        let _ = writeln!(log, "{line}");
+        let _ = log.write_all(crate::log::dated(line).as_bytes());
     }
     if !QUIET.load(Ordering::Relaxed) {
         eprintln!("{line}");

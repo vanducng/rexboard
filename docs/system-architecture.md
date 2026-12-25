@@ -135,7 +135,7 @@ serve uses std threads and channels, with no async runtime. Collectors, extensio
 | `transitions.jsonl.1` | The previous `transitions.jsonl`, replaced each time the file passes 5 MB |
 | `usage/` | One `KEY.json` per pane, `{key, ts, harness, model?, effort?, ctx_pct?, ctx_window?, tok?, cost_usd?, quota_5h?}`, written by `rexboard usage` through a temp file and a rename. `KEY` is `REX_BLOCK`, or `tmux:SOCKET:SERVER_PID:PANE` inside tmux, with any character but letters, digits, `.`, `_` and `-` made `-` |
 | `usage/KEY.lock` | The `flock` the callers for one pane take to decide and publish a report once. It goes with its pane's file |
-| `serve.log` | serve's output when a command started it. A client clears it first when it is over 1 MB |
+| `serve.log` | serve's output when a command started it, and a client's own note when it replaces a serve. Each line starts with the time, UTC to the millisecond, as in `2026-01-02T03:04:05.678Z serve 4242 listening on …`; only a stack overflow or an abort, which the Rust runtime writes itself, has none. A start after a serve that did not stop says so once. A client clears the file first when it is over 1 MB |
 | `tui.json` | The board's display settings on this machine, written by the board and `board --once`; [TUI](tui.md#tuijson) lists the keys. A missing or unreadable file means the defaults |
 | `pick.json` | `rexboard pick`'s own view and sort ([17](decisions/0017-pick-keeps-its-view-and-sort-in-its-own-file.md)), written on a change of either; the board never reads it |
 | `board.json` | The board's and `board --once`'s view, sort, status, `/` text and kept groups ([19](decisions/0019-the-board-opens-where-it-was-left.md)); [TUI](tui.md#boardjson) has the format and the save rules |

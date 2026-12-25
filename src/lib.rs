@@ -1,3 +1,6 @@
+#[macro_use]
+mod log;
+
 mod act;
 mod board;
 mod cli;

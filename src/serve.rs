@@ -138,6 +138,7 @@ enum Msg {
 /// Runs serve in this process until `stop`, SIGINT or SIGTERM.
 pub fn run() -> Result<()> {
     let paths = Paths::find()?;
+    crate::log::date_if_stderr_is(&paths.log());
     paths.create()?;
     let Some((mut lock, previous)) = Lock::take(&paths.lock())? else {
         return Err(Error::ServeRunning(format!(
@@ -151,6 +152,9 @@ pub fn run() -> Result<()> {
         ..Record::default()
     })?;
     paths.tighten();
+    if previous.pid > 0 && paths.socket.exists() {
+        eprintln!("serve {} ended without stopping", previous.pid);
+    }
     state::sweep(&previous);
     state::roll(&paths.transitions());
     let rex_path = rex::locate()?.display().to_string();
@@ -174,6 +178,10 @@ pub fn run() -> Result<()> {
         std::process::id(),
         paths.socket.display()
     );
+
+    if cfg!(debug_assertions) && std::env::var_os("REXBOARD_TEST_PANIC").is_some() {
+        let _ = thread::spawn(|| panic!("asked to by a test\nand on a second line")).join();
+    }
 
     let (tx, rx) = mpsc::channel();
     let accept_tx = tx.clone();
