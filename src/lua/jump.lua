@@ -4,15 +4,35 @@
 local remote = a.host ~= "local"
 local api = remote and rex.server(a.host) or rex
 
--- This machine's app as clients of a remote server: every app connection from this machine's node.
+-- This machine's app as clients of a remote server: every app connection from this machine's node,
+-- or, on a server this machine reaches without a Tailscale identity, the app `client` names.
 local function remote_app()
   local me, err = api.call("server.whoami")
   local node = me and me.principal and me.principal.node
-  if not node then return nil, fail("server.whoami", err or ("no Tailscale identity on " .. a.host)) end
+  if not node and not a.app_client then
+    return nil, fail("server.whoami", err or ("no Tailscale identity on " .. a.host))
+  end
   local list, lerr = api.call("client.list")
   if not list then return nil, fail("client.list", lerr) end
+  local apps = apps_in(list)
+  if not node then
+    local unix, named = {}, {}
+    for _, c in ipairs(apps) do
+      -- A client that reached this server over its tailnet belongs to some other machine's node,
+      -- so only a unix connection can be the app this machine drives.
+      if c.principal and c.principal.transport == "unix" then
+        unix[#unix + 1] = c
+        if c.client_id == a.app_client then return { c } end
+        if c.info and c.info.label == a.app_client then named[#named + 1] = c end
+      end
+    end
+    if #named > 0 then return named end
+    return nil, { ok = false, code = "no_client",
+      error = "no Rex app client named " .. a.app_client .. " on " .. a.host,
+      labels = labels(unix) }
+  end
   local mine = {}
-  for _, c in ipairs(apps_in(list)) do
+  for _, c in ipairs(apps) do
     if c.principal and c.principal.node == node then mine[#mine + 1] = c end
   end
   if #mine == 0 then return nil, { ok = false, code = "not_connected", host = a.host } end

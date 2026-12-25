@@ -548,6 +548,45 @@ fn a_jump_to_another_host_fails_with_the_apps_reason_when_no_connection_can_sele
 }
 
 #[test]
+fn a_jump_to_a_host_reached_without_tailscale_takes_the_app_client_names() {
+    assert_eq!(
+        jump("remote-ssh-named-app"),
+        "ok performed=ssh1:ok",
+        "a server reached over an ssh forward has no node, so `client` says which app to drive"
+    );
+    assert_eq!(
+        jump("remote-ssh-named-app-by-id"),
+        "ok performed=ssh1:ok",
+        "a client id names the same connection"
+    );
+    assert!(
+        jump("remote-ssh-without-a-named-app").starts_with("step=server.whoami"),
+        "without `client` the failure is unchanged: {}",
+        jump("remote-ssh-without-a-named-app")
+    );
+    assert!(
+        jump("remote-ssh-without-a-named-app").contains("no Tailscale identity on mini"),
+        "{}",
+        jump("remote-ssh-without-a-named-app")
+    );
+    assert_eq!(
+        jump("remote-ssh-unknown-label"),
+        "code=no_client labels=MacBookPro error=no Rex app client named nope on mini",
+        "a label nothing answers to is told apart from no app at all, and lists what there is"
+    );
+    assert_eq!(
+        jump("remote-ssh-label-only-on-another-node"),
+        "code=no_client labels= error=no Rex app client named MacBookPro on mini",
+        "a label on another machine's connection is never this machine's app"
+    );
+    assert_eq!(
+        jump("remote-node-wins-over-named-app"),
+        "ok performed=mine:ok",
+        "a host with a Tailscale node keeps the node path, whether or not `client` is set"
+    );
+}
+
+#[test]
 fn a_jump_on_this_host_treats_the_connections_of_one_app_as_one_app() {
     assert_eq!(jump("local-one-app"), "ok performed=l1:ok");
     assert_eq!(

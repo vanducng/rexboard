@@ -160,6 +160,62 @@ local scenarios = {
       args = { app_client = "other" },
     }
   end,
+  -- A server reached over an ssh -L forwarded socket answers whoami with no node.
+  ["remote-ssh-named-app"] = function()
+    return {
+      host = "mini",
+      whoami = { principal = { transport = "unix" } },
+      list = { cli, app("client:ssh1", "MacBookPro", "unix") },
+      answers = answers,
+      args = { app_client = "MacBookPro" },
+    }
+  end,
+  ["remote-ssh-named-app-by-id"] = function()
+    return {
+      host = "mini",
+      whoami = { principal = { transport = "unix" } },
+      list = { cli, app("client:ssh1", "MacBookPro", "unix") },
+      answers = answers,
+      args = { app_client = "client:ssh1" },
+    }
+  end,
+  ["remote-ssh-without-a-named-app"] = function()
+    return {
+      host = "mini",
+      whoami = { principal = { transport = "unix" } },
+      list = { cli, app("client:ssh1", "MacBookPro", "unix") },
+      answers = answers,
+      args = {},
+    }
+  end,
+  ["remote-ssh-unknown-label"] = function()
+    return {
+      host = "mini",
+      whoami = { principal = { transport = "unix" } },
+      list = { cli, app("client:ssh1", "MacBookPro", "unix") },
+      answers = answers,
+      args = { app_client = "nope" },
+    }
+  end,
+  -- A label on a connection from another machine's node is never this machine's app.
+  ["remote-ssh-label-only-on-another-node"] = function()
+    return {
+      host = "mini",
+      whoami = { principal = { transport = "unix" } },
+      list = { cli, app("client:far", "MacBookPro", "tailscale", "laptop") },
+      answers = answers,
+      args = { app_client = "MacBookPro" },
+    }
+  end,
+  -- A host with a node keeps the node path even when `client` is set.
+  ["remote-node-wins-over-named-app"] = function()
+    return {
+      host = "mini",
+      list = { cli, app("client:mine", "desk-app", "tailscale", "desk"), app("client:ssh1", "MacBookPro", "unix") },
+      answers = answers,
+      args = { app_client = "MacBookPro" },
+    }
+  end,
   ["local-only-remote-apps"] = function()
     return {
       host = "local",
@@ -174,7 +230,7 @@ local scene = assert(scenarios[scenario], "no scenario " .. tostring(scenario))(
 
 local performed = {}
 local function call(method, args)
-  if method == "server.whoami" then return { principal = { node = "desk" } } end
+  if method == "server.whoami" then return scene.whoami or { principal = { node = "desk" } } end
   if method == "client.list" then return { clients = scene.list } end
   if method == "client.perform" then
     local answer = scene.answers[args.client_id]
