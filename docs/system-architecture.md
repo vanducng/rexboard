@@ -61,7 +61,7 @@ Rust, under `src/`:
 | `src/board.rs` | The reducer: rows with `since`, turns, `seen` and groups, from host events and an injected clock |
 | `src/serve.rs` | The daemon: collectors, the reducer thread, the socket |
 | `src/state.rs` | Paths, the `flock`, `state.json`, `transitions.jsonl`, and the startup sweep |
-| `src/client.rs` | `ls`, `watch --json`, `seen` and `serve` as clients; starts serve when nothing answers, and replaces an older one. For an open board that lost serve: joins one that runs, or starts one after a crash. The board holds `restart.lock` until that serve has `serve.lock`, and `serve --stop` takes it first, so a stop never misses a serve on its way |
+| `src/client.rs` | `ls`, `watch --json`, `seen` and `serve` as clients; starts serve when nothing answers, and replaces an older one. For an open board that lost serve: joins one that runs, or starts one after a crash. The board holds `restart.lock` until that serve has `serve.lock`, for 2 s at most and only while the board is open, and `serve --stop` takes it first, so a stop finds a serve on its way unless that one is slower |
 | `src/output.rs` | Text for the `ls` table and the board: labels and paths cut to fit, `#N` for twins, widths, ages |
 | `src/show.rs` | `show`, `views` and `hosts`: what the board's card, `v` and top bar show, for the CLI; `show --tail` reads the pane through the board's own tail |
 | `src/jump.rs` | `jump`, `next` and `pick`'s jump: runs `jump.lua`, then marks the row seen through serve; turns Rex's failures into plain errors |
