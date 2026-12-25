@@ -391,6 +391,8 @@ Tells Rex an agent's status from one of its hooks. The hooks `rexboard hooks ins
 | Straight in a Rex pane (`REX_BLOCK`) | pi: the sequence, to pi's terminal, but pi 1.5.1's native status lands after it and wins. Claude Code reports its own state there, so only a `turn` record with the final message ([Agent status](agent-status.md)). Codex reports its own: nothing |
 | Neither | Nothing |
 
+An agent's terminal is that of the nearest parent process that has one. The search stops at an agent with no terminal of its own, such as a `claude -p` or `pi -p` that another agent started, so that run writes nothing to the terminal above it.
+
 | Event | Status |
 | --- | --- |
 | `SessionStart` | `idle` |
