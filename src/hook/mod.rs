@@ -115,11 +115,15 @@ fn tell(app: &str, name: Option<&str>, event: &Value) {
                         .chain(extra)
                         .map(|pairs| osc(&pairs))
                         .collect();
-                    write(&tty, &sequences);
+                    let wrote = if write(&tty, &sequences) {
+                        "wrote"
+                    } else {
+                        "could not write"
+                    };
                     log(
                         name,
                         None,
-                        &format!("wrote {} to the Rex pane", status.state),
+                        &format!("{wrote} {} to the Rex pane", status.state),
                     );
                 }
                 None => log(name, None, "skipped: no tty"),
@@ -127,14 +131,16 @@ fn tell(app: &str, name: Option<&str>, event: &Value) {
             // Claude reports its own state; its final message goes to a `turn` record.
             _ => {
                 let record = name.and_then(|name| turn_record(app, name, &status));
-                let tty = record.as_ref().and(agent_tty());
-                if let (Some(record), Some((_, tty))) = (&record, &tty) {
-                    write(tty, &osc(record));
-                }
-                let what = if tty.is_some() {
-                    " and its turn record"
-                } else {
-                    ""
+                let what = match record.map(|record| (record, agent_tty())) {
+                    None => "",
+                    Some((_, None)) => "; no tty for its turn record",
+                    Some((record, Some((_, tty)))) => {
+                        if write(&tty, &osc(&record)) {
+                            " and its turn record"
+                        } else {
+                            "; could not write its turn record"
+                        }
+                    }
                 };
                 log(
                     name,
@@ -153,7 +159,7 @@ fn tell(app: &str, name: Option<&str>, event: &Value) {
         .chain(&extra)
         .map(|p| wrap(p))
         .collect();
-    write(&tty, &sequences);
+    let written = write(&tty, &sequences);
     if let Some(ask) = ask_record {
         if clear_ask {
             tmux(&["set-option", "-p", "-u", "-t", &pane, "@rex_ask"]);
@@ -166,7 +172,12 @@ fn tell(app: &str, name: Option<&str>, event: &Value) {
     } else {
         tmux(&["set-option", "-p", "-t", &pane, "@rex_status", &pairs]);
     }
-    log(name, Some(&pane), &format!("wrote {}", status.state));
+    let said = if written {
+        format!("wrote {}", status.state)
+    } else {
+        format!("could not write {} to the pane", status.state)
+    };
+    log(name, Some(&pane), &said);
 }
 
 fn decision(event: &Value, status: &mut report::Status) -> Option<String> {
@@ -274,24 +285,50 @@ fn seat_pane() -> Option<String> {
     (panes.len() == 1).then(|| panes[0].to_owned())
 }
 
-/// The agent's pid and tty: its hook processes have no tty, so walk up to the first that does.
+/// Hooks have no tty, so walk up to one, but never past an agent without one: a nested run.
 fn agent_tty() -> Option<(u32, String)> {
     let mut pid = std::os::unix::process::parent_id();
     while pid > 1 {
         let row = output(
             &["ps", "/bin/ps"],
-            &["-o", "ppid=,tty=", "-p", &pid.to_string()],
+            &["-ww", "-o", "ppid=,tty=,args=", "-p", &pid.to_string()],
         )?;
-        let words: Vec<&str> = row.split_whitespace().collect();
-        let [parent, tty] = words[..] else {
-            return None;
-        };
-        if tty != "??" {
+        let mut words = row.split_whitespace();
+        let (parent, tty) = (words.next()?, words.next()?);
+        // `ps` names no terminal `??` on macOS and `?` on Linux.
+        if !matches!(tty, "?" | "??") {
             return Some((pid, format!("/dev/{tty}")));
+        }
+        if is_agent(words) {
+            return None;
         }
         pid = parent.parse().ok()?;
     }
     None
+}
+
+/// `codex app-server` is Codex's own helper, which may sit between a hook and the pane's Codex.
+fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    let base = |word: &'a str| word.rsplit('/').next().unwrap_or(word);
+    let Some(mut program) = args.next().map(base) else {
+        return false;
+    };
+    if program == "node" {
+        let Some(script) = args.find(|arg| !arg.starts_with('-')) else {
+            return false;
+        };
+        program = base(script);
+    }
+    match program {
+        "codex" => args.next() != Some("app-server"),
+        "pi" | "grok" => true,
+        _ => {
+            crate::harness::by_name("claude").is_some_and(|claude| claude.is_process(program))
+                || program
+                    .strip_prefix("grok-")
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        }
+    }
 }
 
 pub(super) fn tmux(args: &[&str]) -> Option<String> {

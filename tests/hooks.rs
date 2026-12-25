@@ -31,7 +31,8 @@ fn rexboard(home: &Path) -> Command {
     cmd
 }
 
-/// The directory holding the fake `tmux`, which every test shares and which is written once.
+/// The directory holding the fake `tmux` and `ps`, which every test shares and which are written
+/// once.
 ///
 /// A test used to write its own script and run it at once. Linux refuses to exec a file while any
 /// process holds it open for writing, and a child that another test thread forks while the script
@@ -64,7 +65,7 @@ fn fake_tmux_dir() -> &'static Path {
     })
 }
 
-/// Writes the fake `tmux` into a new directory under `parent` and waits up to `wait` for it to
+/// Writes the fake `tmux` and `ps` into a new directory under `parent` and waits up to `wait` for it to
 /// run, then returns the directory, which the caller now owns. When it never runs, nothing is
 /// left behind. `after_write` runs between the write and the first exec, which is where a
 /// forked child's copy of the write descriptor would be.
@@ -79,6 +80,22 @@ fn prepare_fake_tmux(
         .tempdir_in(parent)
         .map_err(|err| err.to_string())?;
     let tmux = guard.path().join("tmux");
+    let ps = guard.path().join("ps");
+    std::fs::write(
+        &ps,
+        "#!/bin/sh\n\
+         none=${FAKE_PS_NONE:-?}\n\
+         for pid; do :; done\n\
+         [ -z \"${FAKE_PS_CALLS-}\" ] || echo \"$pid\" >> \"$FAKE_PS_CALLS\"\n\
+         case \"$pid\" in\n\
+         999999901) echo \"999999902 $none ${FAKE_PS_PARENT:--bash}\" ;;\n\
+         999999902) echo \"1 ${FAKE_PS_TTY:-$none} claude\" ;;\n\
+         *) echo \"999999901 $none /bin/sh -c rexboard\" ;;\n\
+         esac\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755))
+        .map_err(|err| err.to_string())?;
     // `display-message` gives the pane's tty, `list-panes` the rows replay reads, and any other
     // call is logged.
     std::fs::write(
@@ -96,11 +113,13 @@ fn prepare_fake_tmux(
         .map_err(|err| err.to_string())?;
     after_write(&tmux);
     let deadline = std::time::Instant::now() + wait;
-    while let Err(err) = std::process::Command::new(&tmux).arg("probe").status() {
-        if err.raw_os_error() != Some(libc::ETXTBSY) || std::time::Instant::now() >= deadline {
-            return Err(format!("the fake tmux does not run: {err}"));
+    for (name, script) in [("tmux", &tmux), ("ps", &ps)] {
+        while let Err(err) = std::process::Command::new(script).arg("probe").output() {
+            if err.raw_os_error() != Some(libc::ETXTBSY) || std::time::Instant::now() >= deadline {
+                return Err(format!("the fake {name} does not run: {err}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Ok(guard.keep())
 }
@@ -160,7 +179,7 @@ fn a_fake_tmux_still_held_open_for_writing_is_waited_for_and_then_given_up_on() 
     assert!(dir.join("tmux").exists() && left() == 1);
 }
 
-/// The PATH that finds the fake `tmux`, after making `dir`'s fake tty (`dir/tty`, empty).
+/// The PATH that finds the fake `tmux` and `ps`, after making `dir`'s fake tty (`dir/tty`, empty).
 fn fake_tmux(dir: &Path) -> String {
     std::fs::write(dir.join("tty"), "").unwrap();
     format!("{}:/usr/bin:/bin", fake_tmux_dir().display())
@@ -489,6 +508,7 @@ fn codexs_stop_hook_keeps_the_turns_usage_too() {
     let stop =
         json!({ "hook_event_name": "Stop", "model": "gpt-5.5-codex", "transcript_path": rollout });
     rexboard(home.path())
+        .env("PATH", fake_tmux(home.path()))
         .env("REX_BLOCK", "block:01a1")
         .args(["hook", "codex", "Stop"])
         .write_stdin(stop.to_string())
@@ -1168,6 +1188,194 @@ fn a_burst_of_callbacks_reports_once_and_nothing_is_sent_that_cannot_be_tracked(
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn pty() -> (std::fs::File, std::fs::File, String) {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let master = unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0 && libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
+        assert!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) == 0);
+        std::fs::File::from_raw_fd(fd)
+    };
+    let path = unsafe {
+        use std::os::fd::AsRawFd;
+        std::ffi::CStr::from_ptr(libc::ptsname(master.as_raw_fd()))
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&path)
+        .unwrap();
+    (master, slave, path)
+}
+
+fn drain(master: &mut std::fs::File) -> String {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n @ 1..) = master.read(&mut chunk) {
+        out.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn in_rex(home: &Path, args: &[&str], stdin: String, envs: &[(&str, &str)]) -> String {
+    let log = home.join("hook.log");
+    let _ = std::fs::remove_file(&log);
+    rexboard(home)
+        .env("PATH", fake_tmux(home))
+        .env("REX_BLOCK", "block:01a1")
+        .env("REXBOARD_HOOK_LOG", &log)
+        .env("FAKE_PS_CALLS", home.join("ps-calls"))
+        .envs(envs.iter().copied())
+        .args(args)
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .stdout("");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    text.split_once(" pane=- ")
+        .map(|(_, action)| action.trim_end().to_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_hook_with_no_terminal_of_its_own_writes_to_the_first_parent_that_has_one() {
+    // Linux `ps` says `?` for no terminal, macOS says `??`.
+    for none in ["?", "??"] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let (mut master, _slave, path) = pty();
+        let tty = path.strip_prefix("/dev/").unwrap();
+        let envs = [("FAKE_PS_NONE", none), ("FAKE_PS_TTY", tty)];
+        let stop = json!({ "hook_event_name": "Stop", "last_assistant_message": "parser fixed" });
+        let said = in_rex(home, &["hook", "claude"], stop.to_string(), &envs);
+        assert_eq!(said, "left the Rex pane done and its turn record", "{none}");
+        let written = drain(&mut master);
+        assert!(
+            written.starts_with("\x1b]7501;id=turn:app=claude-code:state=done:msg="),
+            "{none}: {written:?}"
+        );
+        let said = in_rex(home, &["hook", "pi"], stop.to_string(), &envs);
+        assert_eq!(said, "wrote done to the Rex pane", "{none}");
+        assert!(
+            drain(&mut master).contains("]7501;app=pi:state=done:msg="),
+            "{none}"
+        );
+        in_rex(home, &["usage", "claude"], status_line(7), &envs);
+        assert!(
+            drain(&mut master).contains("]7501;id=usage:app=claude-code:"),
+            "{none}"
+        );
+    }
+}
+
+#[test]
+fn a_run_another_program_started_leaves_the_pane_it_inherited_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (mut master, _slave, path) = pty();
+    let tty = path.strip_prefix("/dev/").unwrap();
+    for nested in [
+        "claude -p fix",
+        "/opt/claude/versions/2.1.358 -p fix",
+        "pi -p",
+        "node /opt/npm/bin/pi -p",
+        "codex exec fix",
+        "grok -p fix",
+        "/opt/grok/grok-1.0.70-linux-x86_64 -p fix",
+    ] {
+        let envs = [("FAKE_PS_PARENT", nested), ("FAKE_PS_TTY", tty)];
+        for event in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] {
+            for harness in ["claude", "pi"] {
+                in_rex(home, &["hook", harness, event], "{}".into(), &envs);
+            }
+        }
+        in_rex(home, &["usage", "claude"], status_line(7), &envs);
+        assert_eq!(drain(&mut master), "", "{nested}");
+    }
+}
+
+#[test]
+fn a_script_of_the_users_between_the_hook_and_its_agent_still_reports() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (mut master, _slave, path) = pty();
+    let tty = path.strip_prefix("/dev/").unwrap();
+    for wrapper in [
+        "python3 /opt/hooks/status.py",
+        "node /opt/hooks/grok-statusline.js",
+        "bash /opt/hooks/pi -p",
+        "codex app-server --listen",
+    ] {
+        let envs = [("FAKE_PS_PARENT", wrapper), ("FAKE_PS_TTY", tty)];
+        let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
+        assert_eq!(said, "wrote done to the Rex pane", "{wrapper}");
+        assert!(
+            drain(&mut master).contains("]7501;app=pi:state=done:"),
+            "{wrapper}"
+        );
+    }
+}
+
+#[test]
+fn the_hook_log_says_when_a_record_could_not_be_written() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let stop = || json!({ "hook_event_name": "Stop" }).to_string();
+    let gone = [("FAKE_PS_TTY", "no/such/tty")];
+    assert_eq!(
+        in_rex(home, &["hook", "claude"], stop(), &gone),
+        "left the Rex pane done; could not write its turn record"
+    );
+    assert_eq!(
+        in_rex(home, &["hook", "pi"], stop(), &gone),
+        "could not write done to the Rex pane"
+    );
+    assert_eq!(
+        in_rex(home, &["hook", "claude"], stop(), &[]),
+        "left the Rex pane done; no tty for its turn record"
+    );
+    assert_eq!(
+        in_rex(home, &["hook", "pi"], stop(), &[]),
+        "skipped: no tty"
+    );
+    let log = home.join("tmux.log");
+    rexboard(home)
+        .env("PATH", fake_tmux(home))
+        .env("TMUX", "/tmp/tmux-501/seats,1234,0")
+        .env("TMUX_PANE", "%3")
+        .env("FAKE_TMUX_TTY", home.join("no/such/tty"))
+        .env("REXBOARD_HOOK_LOG", &log)
+        .args(["hook", "claude"])
+        .write_stdin(stop())
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.trim_end()
+            .ends_with("pane=%3 could not write done to the pane"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_event_with_no_turn_record_does_not_look_for_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let event = json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash" });
+    let said = in_rex(home, &["hook", "claude"], event.to_string(), &[]);
+    assert_eq!(said, "left the Rex pane working");
+    assert!(
+        !home.join("ps-calls").exists(),
+        "no ps for nothing to write"
+    );
+}
+
 /// A pty whose reader is not reading and whose queue is full, as a terminal that is stuck is:
 /// the master and slave stay open for the test.
 struct FullPty {
@@ -1330,6 +1538,7 @@ fn installed_hooks_and_status_line_fail_open_with_rexboard_missing_or_too_old() 
                 .env("HOME", home)
                 .env_remove("TMUX")
                 .env_remove("REX_BLOCK")
+                .env_remove("TERM")
                 .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap()
@@ -1404,6 +1613,7 @@ fn a_rexboard_whose_path_has_a_space_or_a_quote_installs_once() {
         let ran = std::process::Command::new("/bin/sh")
             .args(["-c", &command])
             .env("REXBOARD_HOOK_LOG", home.join("hook.log"))
+            .env("PATH", fake_tmux(home))
             .env("REX_BLOCK", "block:1")
             .env_remove("TMUX")
             .stdin(std::process::Stdio::null())
