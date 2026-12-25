@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -15,8 +15,8 @@ use crate::rex;
 
 /// `sun_path` is 104 bytes on macOS, including the closing NUL.
 const SOCKET_MAX: usize = 103;
-/// transitions.jsonl rolls over to transitions.jsonl.1 past this size when serve starts.
-const TRANSITIONS_MAX: u64 = 5 * 1024 * 1024;
+/// transitions.jsonl rolls over to transitions.jsonl.1 past this size.
+pub const TRANSITIONS_MAX: u64 = 5 * 1024 * 1024;
 
 pub struct Paths {
     pub socket: PathBuf,
@@ -67,8 +67,9 @@ impl Paths {
         let transitions = self.transitions();
         for file in [
             &self.log(),
+            &older(&self.log()),
             &transitions,
-            &transitions.with_extension("jsonl.1"),
+            &older(&transitions),
         ] {
             tighten(file);
         }
@@ -255,17 +256,31 @@ pub fn sweep(previous: &Record) {
     }
 }
 
-fn observer(pid: i32, previous: &Record) -> std::result::Result<(), String> {
+fn ps(pid: i32, fields: &str) -> std::result::Result<String, String> {
     let mut cmd = Command::new("/bin/ps");
-    cmd.args(["-o", "ppid=,pgid=,command=", "-p", &pid.to_string()])
+    cmd.args(["-o", fields, "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let out = rex::spawn(&mut cmd)
         .and_then(std::process::Child::wait_with_output)
         .map_err(|err| format!("ps failed: {err}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.trim();
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Under systemd an orphan goes to the user's own manager, not to init.
+fn user_manager(pid: i32) -> bool {
+    let uid = unsafe { libc::getuid() };
+    ps(pid, "uid=,ppid=,comm=").is_ok_and(|line| is_user_manager(&line, uid))
+}
+
+fn is_user_manager(line: &str, uid: u32) -> bool {
+    line.split_whitespace()
+        .eq([uid.to_string().as_str(), "1", "systemd"])
+}
+
+fn observer(pid: i32, previous: &Record) -> std::result::Result<(), String> {
+    let line = ps(pid, "ppid=,pgid=,command=")?;
     if line.is_empty() {
         return Err("no such process".into());
     }
@@ -276,9 +291,9 @@ fn observer(pid: i32, previous: &Record) -> std::result::Result<(), String> {
     if pgid != pid {
         return Err(format!("not its own process group (pgid {pgid})"));
     }
-    if ppid != 1 && ppid != previous.pid {
+    if ppid != 1 && ppid != previous.pid && !user_manager(ppid) {
         return Err(format!(
-            "parent {ppid} is neither init nor serve {}",
+            "parent {ppid} is neither init, this user's systemd nor serve {}",
             previous.pid
         ));
     }
@@ -323,11 +338,10 @@ pub fn append(path: &Path, transitions: &[Transition]) -> Result<()> {
     if transitions.is_empty() {
         return Ok(());
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = match roll(path, TRANSITIONS_MAX) {
+        Ok(Some(new)) => new,
+        _ => open_append(path)?,
+    };
     let mut text = String::new();
     for transition in transitions {
         text.push_str(&serde_json::to_string(transition).map_err(std::io::Error::other)?);
@@ -337,9 +351,123 @@ pub fn append(path: &Path, transitions: &[Transition]) -> Result<()> {
     Ok(())
 }
 
-/// Keeps transitions.jsonl bounded: one older file, then it is gone.
-pub fn roll(path: &Path) {
-    if fs::metadata(path).is_ok_and(|m| m.len() > TRANSITIONS_MAX) {
-        let _ = fs::rename(path, path.with_extension("jsonl.1"));
+pub fn open_append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// The one older file kept beside a rolled one.
+pub fn older(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    name.into()
+}
+
+/// Over `max`, renames `path` to its older file and opens a new one; if that fails, renames back.
+pub fn roll(path: &Path, max: u64) -> std::io::Result<Option<File>> {
+    roll_with(path, max, open_append)
+}
+
+fn roll_with(
+    path: &Path,
+    max: u64,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> std::io::Result<Option<File>> {
+    let over = || fs::metadata(path).ok().filter(|m| m.len() > max);
+    let (Some(_), Ok(current)) = (over(), File::open(path)) else {
+        return Ok(None);
+    };
+    if unsafe { libc::flock(current.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.kind() {
+            std::io::ErrorKind::WouldBlock => Ok(None),
+            _ => Err(err),
+        };
+    }
+    let held = current.metadata()?;
+    if over().is_none_or(|m| m.ino() != held.ino()) {
+        return Ok(None);
+    }
+    let older = older(path);
+    fs::rename(path, &older)?;
+    open(path).map(Some).inspect_err(|_| {
+        let _ = fs::rename(&older, path);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gone() -> Transition {
+        Transition {
+            at: "2026-01-01T00:00:00Z".into(),
+            host: "local".into(),
+            block_id: "block:a".into(),
+            from: "working".into(),
+            to: "done".into(),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_rolled_still_takes_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transitions.jsonl");
+        let old = "x".repeat(usize::try_from(TRANSITIONS_MAX).unwrap() + 1);
+        fs::write(&path, &old).unwrap();
+        // A file cannot be renamed over a folder, so the roll fails.
+        fs::create_dir_all(older(&path).join("kept")).unwrap();
+        append(&path, &[gone()]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.len() > old.len() && text.contains("block:a"));
+    }
+
+    #[test]
+    fn only_this_users_own_systemd_may_have_adopted_an_observer() {
+        assert!(is_user_manager(" 1000     1 systemd", 1000));
+        for other in [
+            "1001 1 systemd",
+            "0 0 systemd",
+            "1000 4242 systemd",
+            "1000 1 rexboard",
+            "1000 1 systemd-run",
+            "",
+        ] {
+            assert!(!is_user_manager(other, 1000), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn two_rolls_at_once_keep_the_lines() {
+        for _ in 0..500 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("serve.log");
+            fs::write(&path, "the last lines").unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let _ = roll(&path, 1);
+                    });
+                }
+            });
+            assert_eq!(fs::read_to_string(older(&path)).unwrap(), "the last lines");
+        }
+    }
+
+    #[test]
+    fn a_roll_that_cannot_make_the_new_file_puts_the_old_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.log");
+        fs::write(&path, "the last lines").unwrap();
+        let failed = roll_with(&path, 1, |_| Err(std::io::ErrorKind::StorageFull.into()));
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the last lines");
+        assert!(!older(&path).exists());
     }
 }

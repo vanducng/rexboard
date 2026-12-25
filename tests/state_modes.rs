@@ -139,6 +139,7 @@ fn serve_start_tightens_the_state_folder_and_leaves_parents_and_symlink_targets(
         put(&home.state(file), 0o664);
     }
     put(&home.state("transitions.jsonl.1"), 0o400);
+    put(&home.state("serve.log.1"), 0o644);
     put(&home.at("elsewhere/target"), 0o644);
     symlink(home.at("elsewhere/target"), home.state("usage/linked.json")).unwrap();
 
@@ -152,6 +153,7 @@ fn serve_start_tightens_the_state_folder_and_leaves_parents_and_symlink_targets(
         "usage/block-seat-a.json",
         "usage/block-seat-a.lock",
         "usage/block-seat-a.json.4242",
+        "serve.log.1",
     ] {
         assert_eq!(mode(&home.state(file)), 0o600, "{file}");
     }
