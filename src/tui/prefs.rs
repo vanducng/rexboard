@@ -261,7 +261,7 @@ impl Drop for TempFile {
 pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    crate::state::create_dir(parent)?;
+    crate::state::create_private_dir(parent)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let (temp_path, mut temp_file) = loop {
         let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
