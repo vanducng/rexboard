@@ -124,7 +124,7 @@ pub fn execute(cli: &Cli) -> Result<()> {
 fn ls(args: &LsArgs, json: bool) -> Result<()> {
     let config = config::load()?;
     let asked = args.host.as_deref();
-    let want = asked.map(collector::this_machine_or);
+    let want = asked.map(|name| collector::this_machine_or(name, &config.hosts.exclude));
     let asked_as = asked.filter(|_| asked != want);
     let value = rex::run_script(
         None,
@@ -247,14 +247,15 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         ));
     }
     let asked = args.host.as_deref();
+    let config = config::load()?;
     let want = if args.raw {
         asked
     } else {
-        asked.map(collector::this_machine_or)
+        asked.map(|name| collector::this_machine_or(name, &config.hosts.exclude))
     };
     let hosts = watch_hosts(want)?;
     let asked_as = asked.filter(|_| asked != want).map(str::to_owned);
-    let marks = marks::Marks::new(config::load()?.mark.as_ref());
+    let marks = marks::Marks::new(config.mark.as_ref());
     for why in &marks.skipped {
         eprintln!("warning: config.toml {why}");
     }

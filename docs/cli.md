@@ -504,7 +504,7 @@ The hosts serve watches, as the board's top bar sees them: this host as `local` 
 
 ### One server, several names
 
-Rex can reach one server under several names, such as this machine saved as a host in its own list. Its panes show once, under `local` if that is one of the names, else under the first name in A-Z order. Each other name stays `up` with 0 rows and the `error` `same Rex server as NAME`, and `serve.log` says so once. When the shown name goes down or leaves `rex hosts`, the panes show under the next one. `ls --direct` and `watch --direct` do the same and warn on stderr; `watch --raw` prints every name's own lines.
+Rex can reach one server under several names, such as this machine saved as a host in its own list. Its panes show once, under `local` if that is one of the names, else under the first name in A-Z order. Each other name stays `up` with 0 rows and the `error` `same Rex server as NAME`, and `serve.log` says so once. When the shown name goes down or leaves `rex hosts`, the panes show under the next one, and their seen marks and ages move with them, both ways. `ls --direct` and `watch --direct` do the same and warn on stderr; `watch --raw` prints every name's own lines.
 
 Names are matched by the server's `instance_id`, so a server that gives none is never merged.
 

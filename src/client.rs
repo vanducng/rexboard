@@ -517,10 +517,11 @@ fn pick(mut rows: Rows, host: Option<&str>, all: bool) -> Result<Vec<Row>> {
 pub fn ls(args: &LsArgs, json: bool) -> Result<()> {
     let rows = current()?;
     let fields = rows.fields.clone();
+    let shown = args.host.as_deref().map(|name| rows.shown_host(name));
     let considered: Vec<_> = rows
         .hosts
         .iter()
-        .filter(|(h, _)| args.host.as_deref().is_none_or(|want| want == h.as_str()))
+        .filter(|(h, _)| shown.is_none_or(|want| want == h.as_str()))
         .map(|(h, s)| (h.clone(), s.clone()))
         .collect();
     let config_problem = rows.config_problem.clone();

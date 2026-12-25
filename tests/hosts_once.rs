@@ -55,6 +55,27 @@ impl Home {
         fs::write(self.at(&format!("rex/{name}.ndjson")), format!("{line}\n")).unwrap();
     }
 
+    fn serves_done(&self, name: &str, panes: &[&str]) {
+        let line = json!({ "v": 1, "type": "snapshot", "server": "there",
+            "sessions": done(panes) });
+        fs::write(self.at(&format!("rex/{name}.ndjson")), format!("{line}\n")).unwrap();
+    }
+
+    fn row(&self, key: &str) -> Value {
+        let rows = self.json(&["ls", "--json"]);
+        let rows = rows.as_array().unwrap();
+        rows.iter().find(|row| row["key"] == key).unwrap().clone()
+    }
+
+    fn saved(&self, key: &str, seen: bool, since: &str) {
+        let state = self.at("state/rexboard");
+        fs::create_dir_all(&state).unwrap();
+        let marks = json!({ "state": "done", "kind": null, "since": since,
+            "since_estimated": false, "turn_started": null, "last_turn": null, "seen": seen });
+        let text = json!({ "v": 1, "panes": { key: marks }, "jumps": [] });
+        fs::write(state.join("state.json"), text.to_string()).unwrap();
+    }
+
     fn down(&self, name: &str, down: bool) {
         let file = self.at(&format!("rex/{name}.down"));
         if down {
@@ -134,6 +155,15 @@ fn keys(rows: &Value) -> Vec<String> {
         .collect();
     keys.sort();
     keys
+}
+
+fn done(panes: &[&str]) -> Value {
+    let mut done = sessions(panes);
+    for block in done[0]["windows"][0]["blocks"].as_array_mut().unwrap() {
+        block["records"][0]["state"] = "done".into();
+        block["records"][0]["kind"] = Value::Null;
+    }
+    done
 }
 
 fn host<'a>(hosts: &'a Value, name: &str) -> &'a Value {
@@ -255,8 +285,97 @@ fn a_first_name_that_goes_down_hands_the_panes_over_and_takes_them_back() {
 
     home.down("mini", true);
     home.wait_for_panes(&["studio/block:seat-a"]);
+    let by_name = home.json(&["ls", "--json", "--host", "mini"]);
+    assert_eq!(keys(&by_name), ["studio/block:seat-a"]);
     home.down("mini", false);
     home.wait_for_panes(&["mini/block:seat-a"]);
+}
+
+#[test]
+fn seen_marks_and_ages_move_with_the_panes_both_ways() {
+    let home = Home::new(&["mini", "studio"]);
+    home.serves("local", Some("here"), &[]);
+    home.serves_done("mini", &["seat-a", "seat-l"]);
+    home.serves_done("studio", &["seat-a", "seat-l"]);
+    let since = "2025-12-01T00:00:00.000Z";
+    home.saved("mini/block:seat-a", false, since);
+    home.wait_for_panes(&["mini/block:seat-a", "mini/block:seat-l"]);
+    home.run(&["seen", "mini/block:seat-a"]);
+
+    home.down("mini", true);
+    home.wait_for_panes(&["studio/block:seat-a", "studio/block:seat-l"]);
+    let moved = home.row("studio/block:seat-a");
+    assert_eq!(
+        (&moved["seen"], &moved["since"]),
+        (&json!(true), &json!(since))
+    );
+    assert_eq!(home.row("studio/block:seat-l")["seen"], false);
+    home.run(&["seen", "studio/block:seat-l"]);
+
+    home.down("mini", false);
+    home.wait_for_panes(&["mini/block:seat-a", "mini/block:seat-l"]);
+    let back = home.row("mini/block:seat-a");
+    assert_eq!(
+        (&back["seen"], &back["since"]),
+        (&json!(true), &json!(since))
+    );
+    assert_eq!(home.row("mini/block:seat-l")["seen"], true);
+}
+
+#[test]
+fn a_first_name_that_connects_late_takes_the_marks_made_on_the_other() {
+    let home = Home::new(&["mini", "studio"]);
+    home.serves("local", Some("here"), &[]);
+    home.serves_done("mini", &["seat-a"]);
+    home.serves_done("studio", &["seat-a"]);
+    home.saved("mini/block:seat-a", false, "2025-12-01T00:00:00.000Z");
+    fs::write(home.at("rex/mini.delay"), "3").unwrap();
+    let out = home
+        .command(&["serve"])
+        .env("REXBOARD_TEST_READY_WITHIN_SECS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(home.panes(), ["studio/block:seat-a"]);
+    home.run(&["seen", "studio/block:seat-a"]);
+
+    home.wait_for_panes(&["mini/block:seat-a"]);
+    assert_eq!(home.row("mini/block:seat-a")["seen"], true);
+}
+
+#[test]
+fn a_hidden_names_old_marks_do_not_come_back_when_it_takes_over() {
+    let home = Home::new(&["studio"]);
+    home.serves_done("local", &["seat-a"]);
+    home.serves_done("studio", &["seat-a"]);
+    home.saved("studio/block:seat-a", true, "2025-12-01T00:00:00.000Z");
+    fs::write(home.at("rex/studio.delay"), "1").unwrap();
+    home.wait_for_panes(&["local/block:seat-a"]);
+    assert_eq!(home.row("local/block:seat-a")["seen"], false);
+
+    home.down("local", true);
+    home.wait_for_panes(&["studio/block:seat-a"]);
+    let row = home.row("studio/block:seat-a");
+    assert_eq!(row["seen"], false, "{row}");
+    assert_ne!(row["since"], "2025-12-01T00:00:00.000Z");
+}
+
+#[test]
+fn an_excluded_name_is_not_taken_for_this_machine() {
+    let home = listed_twice();
+    fs::create_dir_all(home.at("config/rexboard")).unwrap();
+    fs::write(
+        home.at("config/rexboard/config.toml"),
+        "[hosts]\nexclude = [\"studio\"]\n",
+    )
+    .unwrap();
+
+    let out = home
+        .command(&["ls", "--direct", "--json", "--host", "studio"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("shows under local"), "{said}");
 }
 
 #[test]
@@ -272,9 +391,11 @@ fn a_first_name_that_leaves_rex_hosts_hands_the_panes_over() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     home.wait_for_panes(&["mini/block:seat-a"]);
+    home.run(&["seen", "mini/block:seat-a"]);
 
     home.remotes(&["studio"]);
     home.wait_for_panes(&["studio/block:seat-a"]);
+    assert_eq!(home.row("studio/block:seat-a")["seen"], true);
 }
 
 #[test]
@@ -357,10 +478,7 @@ fn what_was_saved_under_the_hidden_name_finds_the_pane() {
 
 fn listed_twice() -> Home {
     let home = Home::new(&["studio"]);
-    let mut done = sessions(&["seat-a", "seat-l"]);
-    for block in done[0]["windows"][0]["blocks"].as_array_mut().unwrap() {
-        block["records"][0]["state"] = "done".into();
-    }
+    let done = done(&["seat-a", "seat-l"]);
     for name in ["local", "studio"] {
         let line = json!({ "v": 1, "type": "snapshot", "server": "one", "sessions": done });
         fs::write(home.at(&format!("rex/{name}.ndjson")), format!("{line}\n")).unwrap();

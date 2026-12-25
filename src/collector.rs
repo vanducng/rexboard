@@ -380,8 +380,9 @@ impl Servers {
 }
 
 /// `local` if `name` reaches this machine's own Rex server, else `name`.
-pub fn this_machine_or(name: &str) -> &str {
+pub fn this_machine_or<'a>(name: &'a str, exclude: &[String]) -> &'a str {
     let same = name != "local"
+        && !exclude.iter().any(|skip| skip == name)
         && rex::run_script(None, include_str!("lua/same.lua"), &json!({ "name": name }))
             .is_ok_and(|reply| reply["same"] == true);
     if !same {

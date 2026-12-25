@@ -288,6 +288,7 @@ struct Reducer {
     memory: BTreeMap<String, Memory>,
     collectors: BTreeMap<HostId, Collector>,
     servers: Servers,
+    marks_awaiting: BTreeMap<HostId, BTreeMap<String, Memory>>,
     told: BTreeSet<String>,
     hosts: BTreeMap<HostId, &'static str>,
     /// Why a host is down or stopped, until it is up again.
@@ -435,6 +436,7 @@ impl Reducer {
             memory: saved.panes,
             collectors: BTreeMap::new(),
             servers: Servers::default(),
+            marks_awaiting: BTreeMap::new(),
             told: BTreeSet::new(),
             hosts: BTreeMap::new(),
             host_errors: BTreeMap::new(),
@@ -621,7 +623,7 @@ impl Reducer {
                 restart: self.servers.remove(&host),
                 ..Step::default()
             };
-            self.apply_step(&step);
+            self.apply_step(&step, &step.restart);
             self.rows_changed();
         }
         for host in want {
@@ -639,7 +641,13 @@ impl Reducer {
             return;
         }
         let step = self.servers.take(host, event);
-        let mut changed = self.apply_step(&step);
+        let to = self.servers.shown_as(host).unwrap_or(host).to_owned();
+        let mut changed = self.apply_step(&step, std::slice::from_ref(&to));
+        if to != host
+            && let Some(marks) = self.marks_awaiting.remove(&to)
+        {
+            changed.extend(self.board.restore(&to, &marks));
+        }
         if !step.skip {
             changed.extend(match event {
                 HostEvent::Failed(err) => self.stop_host(host, err),
@@ -668,12 +676,17 @@ impl Reducer {
         }
     }
 
-    fn apply_step(&mut self, step: &Step) -> Vec<(String, String)> {
+    fn apply_step(&mut self, step: &Step, to: &[HostId]) -> Vec<(String, String)> {
         let mut changed = Vec::new();
         for name in &step.forget {
+            for to in to {
+                self.move_marks(name, to);
+            }
             changed.extend(self.board.forget(name));
         }
         for (name, first) in &step.hid {
+            // What was saved for it before it was hidden is older than what will move to it.
+            self.restored.insert(name.clone());
             self.hosts.insert(name.clone(), "up");
             self.host_errors
                 .insert(name.clone(), format!("same Rex server as {first}"));
@@ -688,6 +701,17 @@ impl Reducer {
                 .insert(name.clone(), Collector::of(name, self.host_tx.clone()));
         }
         changed
+    }
+
+    fn move_marks(&mut self, from: &str, to: &str) {
+        let marks = self.board.memory().into_iter().filter_map(|(key, marks)| {
+            let block = key.strip_prefix(from)?.strip_prefix('/')?;
+            Some((format!("{to}/{block}"), marks))
+        });
+        self.marks_awaiting
+            .entry(to.to_owned())
+            .or_default()
+            .extend(marks);
     }
 
     fn names_besides(&self, host: &str) -> Vec<String> {
@@ -735,8 +759,15 @@ impl Reducer {
                 self.host_errors.insert(host.to_owned(), capped(reason));
             }
             HostEvent::Event(Event::Snapshot { .. }, _) => {
-                if self.restored.insert(host.to_owned()) {
+                let first = self.restored.insert(host.to_owned());
+                if first {
                     changed.extend(self.board.restore(host, &self.memory));
+                }
+                // Before serve is ready nothing was on a board, so a name's own saved marks stand.
+                if let Some(marks) = self.marks_awaiting.remove(host)
+                    && (!first || self.announced)
+                {
+                    changed.extend(self.board.restore(host, &marks));
                 }
                 self.hosts.insert(host.to_owned(), "up");
                 self.host_errors.remove(host);
