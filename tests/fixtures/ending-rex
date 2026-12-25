@@ -1,0 +1,13 @@
+#!/bin/sh
+# As fake-rex, but an observer ends with the test's folder, so a killed serve leaves none behind.
+here=$(dirname "$0")
+case " $* " in
+  *" do - --all "*)
+    cat >/dev/null
+    observer=observer-studio.ndjson
+    [ "${1:-}" = -S ] && observer=observer-mini.ndjson
+    cat "$here/$observer"
+    while [ -d "$REXBOARD_TEST_PLACE" ]; do sleep 1; done
+    ;;
+  *) exec "$here/fake-rex" "$@" ;;
+esac

@@ -1,6 +1,7 @@
 //! Runs one enabled extension on its own thread: every `every` seconds it sends the current rows
 //! to the adapter and reports what came back, so a slow adapter never holds up serve.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -16,6 +17,7 @@ use serde_json::Value;
 
 use super::Extension;
 use super::contract::{self, Item, MAX_OUTPUT, Parsed, Request, RowIn};
+use crate::output::span;
 
 /// A failing extension keeps its last good result for this many runs, then loses it.
 pub const KEEP_FOR: u32 = 3;
@@ -80,6 +82,7 @@ fn run_loop(
     let stopped = || stop.load(Ordering::SeqCst);
     let mut failures = 0;
     let mut said: BTreeSet<String> = BTreeSet::new();
+    let mut failing: Option<FailureStreak> = None;
     let mut next = Instant::now();
     while !stopped() {
         let now = Instant::now();
@@ -93,8 +96,18 @@ fn run_loop(
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-        let result = run_once(ext, settings, &snapshot, &stopped);
+        let heard = RefCell::new(Vec::new());
+        let result = run_once_with(ext, settings, &snapshot, &stopped, &|line| {
+            heard.borrow_mut().push(line.to_owned());
+        });
+        let heard = heard.into_inner();
+        let pass_on = |lines: &[String]| {
+            for line in lines {
+                eprintln!("ext {name}: {line}");
+            }
+        };
         if stopped() {
+            pass_on(&heard);
             return;
         }
         let ms = u64::try_from(now.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -102,6 +115,11 @@ fn run_loop(
         let (error, results) = match result {
             Ok(parsed) => {
                 failures = 0;
+                if let Some(streak) = failing.take() {
+                    let secs = i64::try_from(streak.since.elapsed().as_secs()).unwrap_or(i64::MAX);
+                    eprintln!("ext {name}: working again after {}", span(secs));
+                }
+                pass_on(&heard);
                 // Each problem once, so an adapter that keeps sending it does not flood the log.
                 for problem in parsed.problems {
                     if said.insert(problem.clone()) {
@@ -112,9 +130,18 @@ fn run_loop(
             }
             Err(why) => {
                 failures += 1;
-                if said.insert(why.clone()) {
+                let streak = failing.get_or_insert_with(|| FailureStreak::since(now));
+                let run = FailedRun {
+                    why: why.clone(),
+                    stderr: heard,
+                };
+                if streak.last_run.as_ref() != Some(&run) {
+                    pass_on(&run.stderr);
+                }
+                if streak.logged_reasons.insert(why.clone()) {
                     eprintln!("ext {name}: {why}");
                 }
+                streak.last_run = Some(run);
                 (Some(why), (failures == KEEP_FOR).then(BTreeMap::new))
             }
         };
@@ -138,6 +165,28 @@ fn run_loop(
             next += every;
         }
     }
+}
+
+struct FailureStreak {
+    since: Instant,
+    logged_reasons: BTreeSet<String>,
+    last_run: Option<FailedRun>,
+}
+
+impl FailureStreak {
+    fn since(since: Instant) -> Self {
+        Self {
+            since,
+            logged_reasons: BTreeSet::new(),
+            last_run: None,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct FailedRun {
+    why: String,
+    stderr: Vec<String>,
 }
 
 /// How long a finished run waits for the adapter's stderr to close.
