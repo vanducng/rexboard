@@ -16,6 +16,8 @@ pub struct Snapshot {
 pub struct HostSnap {
     pub host: String,
     pub error: Option<String>,
+    /// The id of the Rex server this name reached, when it gives one.
+    pub server: Option<String>,
     #[serde(default)]
     pub sessions: Value,
 }

@@ -634,6 +634,8 @@ impl Serve {
             ("TMPDIR", path(self.dir.path().to_owned())),
             ("REXBOARD_REX", path(fixture("fake-rex"))),
             ("FAKE_REX_LOG", path(self.log.clone())),
+            // A usage report would go to the pane the tests were started from.
+            ("REXBOARD_NO_USAGE_REPORT", "1".to_owned()),
         ]
     }
 
@@ -1206,6 +1208,74 @@ fn serve_persists_seen_across_restart() {
         row(&second, "mini/block:web-quiet")["since"],
         quiet_since,
         "an unchanged pane keeps its since"
+    );
+}
+
+/// Ends serve, lets `edit` change what it saved, and returns the row of `mini`'s one pane, done
+/// with `msg` at `at`, as a new serve shows it.
+fn done_after_a_restart(
+    serve: &Serve,
+    (msg, at): (&str, &str),
+    edit: impl Fn(&mut serde_json::Value),
+) -> serde_json::Value {
+    serve.cmd().args(["serve", "--stop"]).assert().success();
+    if let Ok(text) = std::fs::read_to_string(serve.file("state.json")) {
+        assert!(!text.contains("pass"), "no message in state.json: {text}");
+        let mut state = serde_json::from_str(&text).unwrap();
+        edit(&mut state);
+        std::fs::write(serve.file("state.json"), state.to_string()).unwrap();
+    }
+    let snapshot = serde_json::json!({ "v": 1, "type": "snapshot", "rex_version": "0.0.1-test",
+        "sessions": [{ "session_id": "session:web", "label": "web", "windows": [{
+            "window_id": "window:web", "label": "main", "blocks": [
+                { "block_id": "block:web-done", "label": "seat-a", "title": "", "process": {},
+                  "records": [{ "state": "done", "app": "claude-code", "msg": msg,
+                                "updated_at": at }] }] }] }] });
+    let observer = serve.dir.path().join("observer-mini.ndjson");
+    std::fs::write(&observer, format!("{snapshot}\n")).unwrap();
+    let out = serve
+        .cmd()
+        .env("FAKE_REX_OBSERVER_mini", &observer)
+        .args(["ls", "--json"])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    row(&rows, "mini/block:web-done").clone()
+}
+
+#[test]
+fn a_result_that_came_while_serve_was_down_is_unseen() {
+    let serve = Serve::new();
+    let first = ("Tests pass", "2026-01-01T00:00:00Z");
+    let second = ("Docs pass", "2026-01-01T00:05:00Z");
+    let keep = |_: &mut serde_json::Value| {};
+    let mark = || {
+        serve
+            .cmd()
+            .args(["seen", "mini/block:web-done"])
+            .assert()
+            .success();
+    };
+    done_after_a_restart(&serve, first, keep);
+    mark();
+    let same = done_after_a_restart(&serve, first, keep);
+    assert_eq!(same["seen"], true, "the same result was dealt with");
+    let new = done_after_a_restart(&serve, second, keep);
+    assert_eq!(new["seen"], false);
+    assert_eq!(new["group"], "needs_you");
+    assert_eq!(new["since"], "2026-01-01T00:05:00.000Z", "its own age");
+
+    mark();
+    let third = ("Lint pass", "2026-01-01T00:09:00Z");
+    let upgraded = done_after_a_restart(&serve, third, |state| {
+        let pane = state["panes"]["mini/block:web-done"]
+            .as_object_mut()
+            .unwrap();
+        pane.remove("report").expect("this version's own field");
+    });
+    assert_eq!(
+        upgraded["seen"], true,
+        "a state.json from an older version brings back nothing"
     );
 }
 

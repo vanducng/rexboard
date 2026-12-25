@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::board::Row;
+use crate::state::create_dir;
 
 /// What a row's `marked_by` says when the user marked it.
 pub const FAVORITE: &str = "favorite";
@@ -88,6 +89,10 @@ impl Favorites {
         }
     }
 
+    pub fn contains(&self, id: &Id) -> bool {
+        self.0.contains(id)
+    }
+
     /// Adds `favorite` last among the sources of the rows these name, and marks them. Every pane
     /// with the same labels in a tab matches. Entries no row matches stay dormant.
     pub fn apply(&self, rows: &mut [Row]) {
@@ -160,7 +165,7 @@ pub(crate) fn save(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     text.push('\n');
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    create_dir(parent)?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut out = fs::OpenOptions::new()
         .write(true)

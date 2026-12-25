@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use crate::board::Board;
 use crate::cli::{Command, LsArgs, WatchArgs};
-use crate::collector::{Collector, HostEvent};
+use crate::collector::{Collector, HostEvent, Servers, Step};
 use crate::error::Result;
 use crate::event::Event;
 use crate::pane::Snapshot;
@@ -123,12 +123,16 @@ pub fn execute(cli: &Cli) -> Result<()> {
 
 fn ls(args: &LsArgs, json: bool) -> Result<()> {
     let config = config::load()?;
+    let asked = args.host.as_deref();
+    let want = asked.map(|name| collector::this_machine_or(name, &config.hosts.exclude));
+    let asked_as = asked.filter(|_| asked != want);
     let value = rex::run_script(
         None,
         rex::SNAPSHOT,
-        &json!({ "host": args.host, "exclude": config.hosts.exclude }),
+        &json!({ "host": want, "exclude": config.hosts.exclude }),
     )?;
     let rex_version = value["rex_version"].as_str().map(str::to_owned);
+    let local_listed = value["local_listed"] == true;
     let version = rex_version
         .clone()
         .unwrap_or_else(|| "version unknown".into());
@@ -159,9 +163,20 @@ fn ls(args: &LsArgs, json: bool) -> Result<()> {
             host.error.as_deref().unwrap_or_default()
         );
     }
+    if local_listed {
+        eprintln!("warning: {}", collector::LOCAL_NAMED);
+    }
+    let mut servers = Servers::default();
+    for host in &up {
+        servers.reached(&host.host, host.server.as_deref());
+    }
     let mut board = Board::default();
     let now = chrono::Utc::now();
     for host in up {
+        if let Some(first) = servers.shown_as(&host.host) {
+            eprintln!("warning: {}", shown_under(&host.host, first));
+            continue;
+        }
         let snapshot = Event::Snapshot {
             sessions: host.sessions,
             rex_version: rex_version.clone(),
@@ -187,7 +202,7 @@ fn ls(args: &LsArgs, json: bool) -> Result<()> {
     for why in &marks.skipped {
         eprintln!("warning: config.toml {why}");
     }
-    marks.apply(&mut rows);
+    marks.apply(&mut rows, |host| other_names(&servers, host, asked_as));
     if let Some(source) = &args.marked {
         rows.retain(|row| row.marked_by_source(source));
     }
@@ -231,8 +246,16 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
             &["rexboard watch --json", "rexboard watch --raw"],
         ));
     }
-    let hosts = watch_hosts(args.host.as_deref())?;
-    let marks = marks::Marks::new(config::load()?.mark.as_ref());
+    let asked = args.host.as_deref();
+    let config = config::load()?;
+    let want = if args.raw {
+        asked
+    } else {
+        asked.map(|name| collector::this_machine_or(name, &config.hosts.exclude))
+    };
+    let hosts = watch_hosts(want)?;
+    let asked_as = asked.filter(|_| asked != want).map(str::to_owned);
+    let marks = marks::Marks::new(config.mark.as_ref());
     for why in &marks.skipped {
         eprintln!("warning: config.toml {why}");
     }
@@ -241,14 +264,15 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         .duration
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let (tx, rx) = mpsc::channel();
-    let collectors: BTreeMap<String, Collector> = hosts
+    let mut collectors: BTreeMap<String, Collector> = hosts
         .iter()
         .map(|host| {
             let id = host.as_deref().unwrap_or("local").to_owned();
             (id, Collector::spawn(host.clone(), tx.clone()))
         })
         .collect();
-    drop(tx);
+    let mut servers = Servers::default();
+    let mut told = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut out = std::io::stdout().lock();
     let mut board = Board::default();
@@ -256,7 +280,7 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
     while !interrupted() && deadline.is_none_or(|d| Instant::now() < d) {
         if due.is_some_and(|due| Instant::now() >= due) {
             due = None;
-            if print_rows(&mut out, &board, &marks).is_err() {
+            if print_rows(&mut out, &board, &marks, &servers, asked_as.as_deref()).is_err() {
                 return Ok(());
             }
         }
@@ -269,6 +293,28 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if failed.contains(&host) {
+            continue;
+        }
+        let step = if args.raw {
+            Step::default()
+        } else {
+            servers.take(&host, &event)
+        };
+        for name in &step.forget {
+            if !board.forget(name).is_empty() {
+                due.get_or_insert_with(|| Instant::now() + DEBOUNCE);
+            }
+        }
+        for (name, first) in &step.hid {
+            let said = shown_under(name, first);
+            if told.insert(said.clone()) {
+                eprintln!("warning: {said}");
+            }
+        }
+        for name in &step.restart {
+            collectors.insert(name.clone(), Collector::of(name, tx.clone()));
+        }
+        if step.skip {
             continue;
         }
         if let HostEvent::Failed(err) = event {
@@ -302,9 +348,19 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         }
     }
     if due.is_some() {
-        let _ = print_rows(&mut out, &board, &marks);
+        let _ = print_rows(&mut out, &board, &marks, &servers, asked_as.as_deref());
     }
     Ok(())
+}
+
+/// `asked_as` is a name given to `--host` that was never watched itself.
+fn other_names(servers: &Servers, host: &str, asked_as: Option<&str>) -> Vec<String> {
+    let others = servers.others(host).into_iter().map(|(name, _)| name);
+    others.chain(asked_as.map(str::to_owned)).collect()
+}
+
+fn shown_under(name: &str, first: &str) -> String {
+    format!("{name} is the same Rex server as {first}; its panes show under {first}")
 }
 
 /// Local and every remote host, or only the one `--host` names.
@@ -350,13 +406,19 @@ fn stop_host(failed: &mut BTreeSet<String>, hosts: usize, host: &str, err: Error
     Ok(())
 }
 
-fn print_rows(out: &mut impl Write, board: &Board, marks: &marks::Marks) -> std::io::Result<()> {
+fn print_rows(
+    out: &mut impl Write,
+    board: &Board,
+    marks: &marks::Marks,
+    servers: &Servers,
+    asked_as: Option<&str>,
+) -> std::io::Result<()> {
     let mut rows: Vec<_> = board
         .rows(chrono::Utc::now())
         .into_iter()
         .filter(|row| row.pane.is_agent())
         .collect();
-    marks.apply(&mut rows);
+    marks.apply(&mut rows, |host| other_names(servers, host, asked_as));
     writeln!(out, "{}", serde_json::to_string(&rows)?)?;
     out.flush()
 }

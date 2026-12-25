@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +23,10 @@ use crate::{interrupted, output, rex, serve, stop_on_signals};
 const START_WITHIN: Duration = Duration::from_secs(2);
 /// Far longer than one restart or heal takes, so only a stuck one runs into it.
 const TURN_WITHIN: Duration = Duration::from_secs(30);
+/// How long a board keeps the turn for a serve it started, which takes the lock within moments.
+const START_HOLD: Duration = Duration::from_secs(2);
+/// How long a stop waits for the turn, which is longer than a board keeps it.
+const STOP_TURN: Duration = Duration::from_secs(3);
 /// How long a held lock may still name the last holder's dead pid, or none, before it counts
 /// as stuck.
 const RECORD_WITHIN: Duration = Duration::from_millis(500);
@@ -47,9 +53,33 @@ pub struct Rows {
     /// Why a host is down or stopped.
     #[serde(default)]
     pub host_errors: BTreeMap<String, String>,
+    /// Each host's other names on the same Rex server.
+    #[serde(default)]
+    pub also_named: BTreeMap<String, Vec<String>>,
     /// Set while config.toml cannot be read; serve works without it.
     #[serde(default)]
     pub config_problem: Option<crate::config::Bad>,
+}
+
+impl Rows {
+    /// The host that shows `name`'s panes: `name`, unless another name of its server does.
+    pub fn shown_host<'a>(&'a self, name: &'a str) -> &'a str {
+        let has_rows = |host: &str| self.rows.iter().any(|row| row.pane.host == host);
+        if has_rows(name) {
+            return name;
+        }
+        let mut others = self.also_named.get(name).into_iter().flatten();
+        others
+            .find(|other| has_rows(other))
+            .map_or(name, String::as_str)
+    }
+
+    pub fn shown_key(&self, key: &str) -> String {
+        match key.split_once('/') {
+            Some((host, block)) => format!("{}/{block}", self.shown_host(host)),
+            None => key.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -150,7 +180,7 @@ pub fn connect_or_start(paths: &Paths) -> Result<UnixStream> {
     // serve may close as it stops; wait_gone is what proves it stopped.
     let _ = send(&mut old_serve, &json!({ "cmd": "stop" }));
     let _ = read(&mut BufReader::new(&old_serve), &mut String::new());
-    wait_gone(paths, pid)?;
+    wait_gone(paths, pid, Then::Restart)?;
     let stream = reach(paths, Some(&turn))?;
     notice(
         paths,
@@ -227,7 +257,7 @@ fn heal(paths: &Paths, pid: i32, turn: Option<&Lock>) -> Result<()> {
         return Err(refusal(paths, Some(pid)));
     }
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    wait_gone(paths, Some(pid))?;
+    wait_gone(paths, Some(pid), Then::Restart)?;
     start(paths)?;
     notice(
         paths,
@@ -331,6 +361,7 @@ fn notice(paths: &Paths, line: &str) {
     if let Ok(mut log) = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(paths.log())
     {
         let _ = writeln!(log, "{line}");
@@ -349,6 +380,7 @@ fn start(paths: &Paths) -> Result<u32> {
     let log = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&log_path)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["serve", "--foreground"])
@@ -475,8 +507,12 @@ fn pick(mut rows: Rows, host: Option<&str>, all: bool) -> Result<Vec<Row>> {
                 &["rex hosts", "rexboard ls"],
             ));
         }
-        rows.hosts.retain(|h, _| h == want);
-        rows.rows.retain(|row| row.pane.host == want);
+        let shown = rows.shown_host(want).to_owned();
+        if shown != want {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| eprintln!("note: {want} shows under {shown}"));
+        }
+        rows.rows.retain(|row| row.pane.host == shown);
     }
     Ok(rows
         .rows
@@ -488,10 +524,11 @@ fn pick(mut rows: Rows, host: Option<&str>, all: bool) -> Result<Vec<Row>> {
 pub fn ls(args: &LsArgs, json: bool) -> Result<()> {
     let rows = current()?;
     let fields = rows.fields.clone();
+    let shown = args.host.as_deref().map(|name| rows.shown_host(name));
     let considered: Vec<_> = rows
         .hosts
         .iter()
-        .filter(|(h, _)| args.host.as_deref().is_none_or(|want| want == h.as_str()))
+        .filter(|(h, _)| shown.is_none_or(|want| want == h.as_str()))
         .map(|(h, s)| (h.clone(), s.clone()))
         .collect();
     let config_problem = rows.config_problem.clone();
@@ -565,12 +602,22 @@ pub fn ls(args: &LsArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Prints the agent rows on every change, until --for, a signal, or serve stopping.
 /// Calls `each` with every rows line serve sends, and with None at least every 200ms, until
 /// serve closes or `each` returns false.
-pub fn subscribe(mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
-    let paths = Paths::find()?;
-    let mut stream = connect_or_start(&paths)?;
+pub fn subscribe(each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
+    follow(connect_or_start(&Paths::find()?)?, each)
+}
+
+/// `subscribe` to a serve that is already running; false when none answers. It never starts,
+/// replaces or signals one, so a timer may call it.
+pub fn join(each: impl FnMut(Option<Rows>) -> bool) -> Result<bool> {
+    let Some(stream) = connect(&Paths::find()?)? else {
+        return Ok(false);
+    };
+    follow(stream, each).map(|()| true)
+}
+
+fn follow(mut stream: UnixStream, mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
     send(&mut stream, &json!({ "cmd": "subscribe" }))?;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut reader = BufReader::new(stream);
@@ -588,6 +635,50 @@ pub fn subscribe(mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
     }
 }
 
+/// Starts serve if the last one died without stopping; false when it did not. A serve that stops
+/// removes its socket before it lets the lock go, so the lock is read first: the other way round,
+/// a stop in between would read as a crash.
+///
+/// It has the turn from that check until the new serve has the lock, so a stop never finds
+/// nothing to stop while serve is on its way, and one board starts it, not each. Without the
+/// turn it starts nothing. `wanted` is whether the board still waits for this.
+pub fn restart_crashed(wanted: impl Fn() -> bool) -> Result<bool> {
+    let paths = Paths::find()?;
+    let Some(_turn) = Lock::wait(&paths.restart(), Duration::ZERO)? else {
+        return Ok(false);
+    };
+    if Lock::held(&paths.lock()) || !left_socket(&paths) {
+        return Ok(false);
+    }
+    let pid = i32::try_from(start(&paths)?).unwrap_or_default();
+    notice(
+        &paths,
+        "serve died without stopping; a board started it again",
+    );
+    let deadline = Instant::now() + START_HOLD;
+    // Its pid too: for a moment a serve has the lock and the record still names the last one.
+    let has_lock = || Lock::held(&paths.lock()) && recorded_pid(&paths) == Some(pid);
+    while !has_lock() && alive(pid) && wanted() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(true)
+}
+
+fn left_socket(paths: &Paths) -> bool {
+    paths.socket.symlink_metadata().is_ok()
+}
+
+/// Removes what a crashed serve left, so that no board takes a serve the user stopped for a
+/// crashed one. Under the lock, since a serve that holds it owns the socket.
+fn forget_crash(paths: &Paths) {
+    if left_socket(paths)
+        && let Ok(Some(_lock)) = Lock::take(&paths.lock())
+    {
+        let _ = std::fs::remove_file(&paths.socket);
+    }
+}
+
+/// Prints the agent rows on every change, until --for, a signal, or serve stopping.
 pub fn watch(args: &WatchArgs) -> Result<()> {
     let paths = Paths::find()?;
     let mut stream = connect_or_start(&paths)?;
@@ -722,8 +813,16 @@ pub fn stop_serve(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stops the serve on `paths`; false when none was running.
+/// Stops the serve on `paths`, and lets no open board start it again; false when none was running.
 pub(crate) fn stop(paths: &Paths) -> Result<bool> {
+    // A board may be starting serve right now. Without the turn in time it stops what it finds.
+    let _turn = Lock::wait(&paths.restart(), STOP_TURN).ok().flatten();
+    let stopped = stop_running(paths)?;
+    forget_crash(paths);
+    Ok(stopped)
+}
+
+fn stop_running(paths: &Paths) -> Result<bool> {
     let pid = match connect(paths)? {
         Some(mut stream) => {
             let pid = recorded_pid(paths);
@@ -746,12 +845,19 @@ pub(crate) fn stop(paths: &Paths) -> Result<bool> {
         }
         None => return Ok(false),
     };
-    wait_gone(paths, pid)?;
+    wait_gone(paths, pid, Then::StayDown)?;
     Ok(true)
 }
 
+/// What follows once serve is gone, and so what to run when it will not go.
+#[derive(Clone, Copy)]
+enum Then {
+    Restart,
+    StayDown,
+}
+
 /// Waits up to 5s for `pid` to exit, or with no pid for nothing to answer on the socket.
-fn wait_gone(paths: &Paths, pid: Option<i32>) -> Result<()> {
+fn wait_gone(paths: &Paths, pid: Option<i32>, then: Then) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let running = || match pid {
         Some(pid) => alive(pid),
@@ -765,13 +871,19 @@ fn wait_gone(paths: &Paths, pid: Option<i32>) -> Result<()> {
                     paths.log().display()
                 )));
             };
-            let kill = format!("kill -9 {pid}");
+            let steps = match then {
+                Then::Restart => vec![format!("kill -9 {pid}"), "rexboard ls".to_owned()],
+                // One line, as a terminal shows one step. A killed serve looks crashed, and an
+                // open board would start it again.
+                Then::StayDown => vec![format!("kill -9 {pid} && rexboard serve --stop")],
+            };
+            let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
             return Err(Error::serve_with(
                 format!(
                     "serve (pid {pid}) did not exit within 5s; see {}",
                     paths.log().display()
                 ),
-                &[kill.as_str(), "rexboard ls"],
+                &steps,
             ));
         }
         thread::sleep(Duration::from_millis(20));
@@ -828,6 +940,70 @@ fn proc_name(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state dir with a lock and the socket file of a serve that is gone.
+    fn after_a_crash(dir: &std::path::Path) -> Paths {
+        let paths = Paths {
+            socket: dir.join("serve.sock"),
+            dir: dir.to_owned(),
+        };
+        std::fs::write(paths.lock(), r#"{"pid":999999,"rex":"rex","children":[]}"#).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&paths.socket).unwrap());
+        paths
+    }
+
+    #[test]
+    fn forgetting_a_crash_removes_the_socket_and_leaves_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let record = std::fs::read_to_string(paths.lock()).unwrap();
+        forget_crash(&paths);
+        assert!(!left_socket(&paths));
+        assert_eq!(std::fs::read_to_string(paths.lock()).unwrap(), record);
+        assert!(!Lock::held(&paths.lock()), "the lock is let go");
+    }
+
+    #[test]
+    fn forgetting_a_crash_leaves_a_serve_that_has_just_started_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let _serve = Lock::take(&paths.lock()).unwrap().expect("free");
+        forget_crash(&paths);
+        assert!(left_socket(&paths));
+    }
+
+    #[test]
+    fn a_stop_that_fails_names_the_kill_and_the_stop_again_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stays = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i32::try_from(stays.id()).unwrap();
+        let err = wait_gone(&paths(dir.path()), Some(pid), Then::StayDown).unwrap_err();
+        let _ = stays.kill();
+        let _ = stays.wait();
+        assert_eq!(
+            err.next_steps(),
+            [format!("kill -9 {pid} && rexboard serve --stop")]
+        );
+    }
+
+    #[test]
+    fn a_serve_gets_the_lock_while_stops_forget_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let _ = std::fs::write(&paths.socket, "");
+                    forget_crash(&paths);
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let taken = (0..100).all(|_| Lock::take(&paths.lock()).unwrap().is_some());
+            done.store(true, Ordering::SeqCst);
+            assert!(taken);
+        });
+    }
 
     fn paths(dir: &std::path::Path) -> Paths {
         Paths {

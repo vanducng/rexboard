@@ -47,5 +47,6 @@ local function snapshot(api, placed)
   for _, s in ipairs(api.call("session.list").sessions or {}) do
     sessions[#sessions + 1] = session_entry(api, s, placed)
   end
-  return { sessions = sessions }
+  local status = api.call("server.status")
+  return { sessions = sessions, server = status and status.instance_id }
 end

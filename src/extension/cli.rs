@@ -366,13 +366,17 @@ fn act(go: &Go, rows: Option<&Path>, json: bool) -> Result<()> {
                 &[&format!("actions: {}", names.join(", "))],
             )
         })?;
-    let rows = match rows {
-        Some(file) => read_rows(file)?,
-        None => crate::client::all_rows()?,
+    let (rows, key) = match rows {
+        Some(file) => (read_rows(file)?, go.key.to_owned()),
+        None => {
+            let now = crate::client::current()?;
+            let key = now.shown_key(go.key);
+            (now.rows, key)
+        }
     };
     let row = rows
         .iter()
-        .find(|r| r.key == go.key)
+        .find(|r| r.key == key)
         .ok_or_else(|| Error::extension(format!("no row {}", go.key), &["rexboard ls"]))?;
     let offered = super::action::Offered {
         extension: go.name.to_owned(),

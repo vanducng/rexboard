@@ -86,11 +86,11 @@ In a terminal each line fits its width: `WHAT` is cut first, then `WHERE` (a lon
 | `updated_at` | string or null | RFC 3339 time Rex received the record. It changes on every report, not only on a state change |
 | `source` | string | `native`: the agent in the pane reports its own status. `bridge`: the record came through tmux (tmux wrote it, or is the pane's foreground process, or the foreground is a shell started as `/bin/sh`, OpenRig's `sh -c ... tmux attach` wrapper). `inferred`: no record, state read from the title. An extension's name: no record, and that extension gave the row a fallback status. See [Agent status](agent-status.md) |
 | `children` | object | Counts by state of the pane's other records, such as Claude subagents: `{"working": 1}` |
-| `since` | string | RFC 3339 UTC time the pane entered its current `state` and `kind`. A report in the same state keeps it |
+| `since` | string | RFC 3339 UTC time the pane entered its current `state` and `kind`. A report in the same state keeps it, except a new `done`, `blocked` or `error` ([what counts as new](#what-counts-as-a-new-result)) |
 | `since_estimated` | boolean | `true` when rexboard did not see the change: a row first seen in a snapshot that is `working` (its `updated_at` is the last report, not the start) or has no record, or an `updated_at` that is not RFC 3339 (see Notes on fields) |
 | `turn_started` | string or null | When the pane last entered `working` |
 | `last_turn` | integer or null | Seconds from entering `working` to the next `done` or `blocked`. Short when the turn was already running when rexboard started |
-| `seen` | boolean | `false` after the pane enters `done`, `blocked` or `error`; `true` once it enters `working` again. A `done`, `blocked` or `error` first seen in a snapshot starts unseen. `rexboard seen KEY`, a jump, or `m` on the board marks it seen |
+| `seen` | boolean | `false` after the pane enters `done`, `blocked` or `error`, or reports [a new one](#what-counts-as-a-new-result); `true` once it enters `working` again. A `done`, `blocked` or `error` first seen in a snapshot starts unseen. `rexboard seen KEY`, a jump, or `m` on the board marks it seen |
 | `stale` | boolean | `true` while the host's observer is down; the next snapshot clears it |
 | `suspect` | boolean | `true` when the record says `working`, its last report is more than 120 seconds old, and the pane disagrees: its title starts with Claude's idle `✳ `, or a shell (`zsh`, `bash`, `fish`, `sh`) is back in front. `state` keeps the record's value; the board and the `ls` table show `idle?` (see Notes on fields) |
 | `suspect_reason` | string or null | Why, as in `reported working at 14:02; the title shows idle`. A report a day old or more gives its date: `reported working at Oct 24 14:02; zsh is back in front` |
@@ -139,7 +139,7 @@ rexboard watch --raw --for 60       # stop after 60 seconds
 
 ### Rows (`--json`)
 
-Each line is one JSON array: the agent rows from every host, in the same shape and order as `ls --json`. A new line follows each change to any row, at most one every 100ms, so a burst of reports prints once. A host's `down` marks its rows `stale`; its next snapshot replaces them, and `since`, `seen` and the turn fields survive for panes whose `state` and `kind` did not change. A host that sends a line or record rexboard cannot read restarts its observer, as [Down and restart](#down-and-restart) describes; its rows stay `stale` until the new snapshot, and the other hosts keep printing. Pending rows print once more when `watch` stops.
+Each line is one JSON array: the agent rows from every host, in the same shape and order as `ls --json`. A new line follows each change to any row, at most one every 100ms, so a burst of reports prints once. A host's `down` marks its rows `stale`; its next snapshot replaces them, and `since`, `seen` and the turn fields survive for panes whose `state` and `kind` did not change and that show no [new result](#what-counts-as-a-new-result). A host that sends a line or record rexboard cannot read restarts its observer, as [Down and restart](#down-and-restart) describes; its rows stay `stale` until the new snapshot, and the other hosts keep printing. Pending rows print once more when `watch` stops.
 
 ### Lines (`--raw`)
 
@@ -159,7 +159,7 @@ A missing value is `null`. `ids` is `[]` when empty.
 
 | `type` | Other fields | When |
 | --- | --- | --- |
-| `snapshot` | `sessions`, `rex_version` | First line from each observer, and again after every restart. `sessions` is the full session, window and block tree in Rex's shape |
+| `snapshot` | `sessions`, `rex_version`, `server` | First line from each observer, and again after every restart. `sessions` is the full session, window and block tree in Rex's shape. `server` is the `instance_id` of Rex's `server.status`, left out by a server that gives none |
 | `status` | `session_id`, `block_id`, `record_id`, `record` | A pane reported a status. `record` is Rex's record (`state`, `kind`, `msg`, `app`, `effective_app`, `owner`, `updated_at`). `record_id` is `""` or `null` for the pane's main record, else the sub-record's id, such as a Claude subagent |
 | `status_removed` | `session_id`, `block_id`, `ids`, `reason` | Status records were cleared |
 | `title` | `session_id`, `block_id`, `title` | The terminal title changed |
@@ -229,7 +229,25 @@ rexboard serve --stop         # stop it and its observers
 
 The socket, `serve.sock`, sits beside `serve.lock` in the state dir, so every caller finds the running serve whatever its `TMPDIR` or `XDG_RUNTIME_DIR`. If that path is longer than 103 bytes, commands fail with `SERVE`: set a shorter `XDG_STATE_HOME` everywhere rexboard runs (it also holds `state.json`). serve keeps the environment of the command that started it, so after changing `REXBOARD_REX` or `REX_BIN_DIR`, run `rexboard serve --stop`.
 
-serve keeps `since`, `seen` and the turn fields in `state.json`, and puts them back after a restart for every pane whose `state` and `kind` did not change. It appends each state change to `transitions.jsonl`. [System architecture](system-architecture.md) has the protocol and the files.
+serve keeps `since`, `seen` and the turn fields in `state.json`, and puts them back after a restart for every pane whose `state` and `kind` did not change and that shows no new result. It appends each state change to `transitions.jsonl`. [System architecture](system-architecture.md) has the protocol and the files.
+
+#### What counts as a new result
+
+A pane can finish, block or fail again while serve is stopped or its host is away, or with no `working` report in between. A new result is unseen, even if you marked the last one seen, and has its own `since`.
+
+To tell a new result from the last one, serve compares when Rex received the report and the report's `msg`. It keeps a hash of the message, never the text.
+
+- **Both changed:** the result is new.
+- **Either is the same:** it is the same result, and stays seen if you marked it. A hook replay has a new time and the same message. A final message that lands after its `done` leaves the time as it was.
+- **No message, or only the `Done` a hook sends when it has none:** only the time counts.
+
+Limits:
+
+- A new result with exactly the same message as the last one counts as the same, so it stays seen.
+- In tmux, Claude can report one permission prompt twice, first as `Allow Bash?` and then in its own words. The second counts as new, so a `blocked` row you marked seen in between turns unseen again. It stays in NEEDS YOU either way.
+- A status that comes from an [extension](extensions.md) has no time. Two results in a row from it count as the same, so the second stays seen. After a restart, its `done`, `blocked` or `error` returns as unseen.
+
+Upgrading brings back no handled result: a `state.json` from an older version has nothing to compare, so a result that arrived during the upgrade stays seen.
 
 ### Upgrades take effect by themselves
 
@@ -241,7 +259,7 @@ A lock holder that is not rexboard is left alone. The command fails with `SERVE`
 
 ### `serve --stop`
 
-It exits 0 whether or not serve was running. A serve that holds the lock but does not answer gets SIGTERM, but only when the pid in `serve.lock` is a `rexboard` process: by its executable's path, or by its process name when the path cannot be read, as on macOS once an upgrade has deleted the binary it runs. A serve that ignores SIGTERM is named with `kill -9 N` as the next step. `--stop` waits up to 5 seconds for serve's process to exit, then fails with `SERVE`.
+It exits 0 whether or not serve was running. serve then stays down until a command, or `R` on a board, starts it: an open board starts serve by itself only [after a crash](tui.md#when-serve-goes-away), and `--stop` after a crash ends that too. A serve that holds the lock but does not answer gets SIGTERM, but only when the pid in `serve.lock` is a `rexboard` process: by its executable's path, or by its process name when the path cannot be read, as on macOS once an upgrade has deleted the binary it runs. A serve that ignores SIGTERM is named with `kill -9 N && rexboard serve --stop` as the next step: a killed serve looks like a crash to an open board, and the second stop keeps it down. While a board is starting serve, `--stop` waits for that serve and then stops it. A serve that takes more than 2 seconds to start, or whose board quits meanwhile, can still come up after `--stop` has ended: run `rexboard serve --stop` again. `--stop` waits up to 5 seconds for serve's process to exit, then fails with `SERVE`.
 
 `serve --json` prints `{"ok":true,"pid":N,"already_running":BOOL,"socket":PATH}` (`pid` is `null` when unknown), and `serve --stop --json` prints `{"ok":true,"running":false}`.
 
@@ -253,7 +271,7 @@ rexboard seen --all-done                    # every unseen done row, as the boar
 rexboard seen --all-done --host mini --filter api
 ```
 
-Marks a pane seen, by the `key` from `ls --json`: an unseen `done` leaves `needs_you`. serve keeps it across restarts until the pane changes state again. It prints `seen KEY`; with `--json`, `{"ok":true,"key":KEY}`. An unknown key fails with `NOT_FOUND` (exit 1), and a key without `/` with `USAGE` (exit 2).
+Marks a pane seen, by the `key` from `ls --json`: an unseen `done` leaves `needs_you`. serve keeps it across restarts until the pane changes state or shows [a new result](#what-counts-as-a-new-result). It prints `seen KEY`; with `--json`, `{"ok":true,"key":KEY}`. An unknown key fails with `NOT_FOUND` (exit 1), and a key without `/` with `USAGE` (exit 2).
 
 `--all-done` marks every unseen `done` agent row seen, as the board's `:seen` does; `--host` and `--filter` (the same as `ls --filter`, and repeatable) narrow which. It prints `2 done rows marked seen`, or `no unseen done rows`; with `--json`, the keys it marked:
 
@@ -498,11 +516,21 @@ The views `ls --view` and the board's `v` take, in the board's order: the built-
 rexboard hosts
 ```
 
-The hosts serve watches, as the board's top bar sees them: this host as `local` and every `rex hosts` entry, each with its state (`starting`, `up`, `down` or `stopped`), how many agent rows it has, and why it is down or stopped, until it is up again. `down` retries by itself; `stopped` does not (see [Down and restart](#down-and-restart)). With `--json`:
+The hosts serve watches, as the board's top bar sees them: this host as `local` and every `rex hosts` entry, each with its state (`starting`, `up`, `down` or `stopped`), how many agent rows it has, and why it is down or stopped, until it is up again, or which name shows its panes. `down` retries by itself; `stopped` does not (see [Down and restart](#down-and-restart)). With `--json`:
 
 ```json
 [{"error":null,"host":"local","rows":4,"state":"up"},{"error":"observer exited (exit status: 1): observer.lua:12: attempt to index a nil value","host":"mini","rows":0,"state":"down"}]
 ```
+
+### One server, several names
+
+Rex can reach one server under several names, such as this machine saved as a host in its own list. Its panes show once, under `local` if that is one of the names, else under the first name in A-Z order. Each other name stays `up` with 0 rows and the `error` `same Rex server as NAME`, and `serve.log` says so once. When the shown name goes down or leaves `rex hosts`, the panes show under the next one, and their seen marks and ages move with them, both ways. `ls --direct` and `watch --direct` do the same and warn on stderr; `watch --raw` prints every name's own lines.
+
+Names are matched by the server's `instance_id`, so a server that gives none is never merged.
+
+A hidden name keeps working where you typed it: `--host`, the `host` of a `[[mark]]` rule (a glob too), a key such as `studio/BLOCK_ID`, and a favorite, a letter or `jump -` saved under it. The rows carry the shown name, and `--host` says so on stderr. A kept group (`+`, `--keep`) and a `host:` filter match the shown name only. `ls --direct --host` asks only that host and this machine, so a second name of another remote machine keeps the name you asked for.
+
+A host that `rex hosts` calls `local` is not asked, since `local` means this machine; `serve.log` says so.
 
 ## `rexboard jump`, `next` and `pick`
 

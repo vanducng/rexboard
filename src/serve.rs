@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::board::{Board, Group, Memory, Row};
-use crate::collector::{self, Collector, HostEvent, HostId};
+use crate::collector::{self, Collector, HostEvent, HostId, Servers, Step};
 use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::extension::runner::Report;
@@ -150,6 +150,7 @@ pub fn run() -> Result<()> {
         pid: std::process::id() as i32,
         ..Record::default()
     })?;
+    paths.tighten();
     state::sweep(&previous);
     state::roll(&paths.transitions());
     let rex_path = rex::locate()?.display().to_string();
@@ -287,6 +288,9 @@ struct Reducer {
     board: Board,
     memory: BTreeMap<String, Memory>,
     collectors: BTreeMap<HostId, Collector>,
+    servers: Servers,
+    marks_awaiting: BTreeMap<HostId, BTreeMap<String, Memory>>,
+    told: BTreeSet<String>,
     hosts: BTreeMap<HostId, &'static str>,
     /// Why a host is down or stopped, until it is up again.
     host_errors: BTreeMap<HostId, String>,
@@ -432,6 +436,9 @@ impl Reducer {
             board: Board::default(),
             memory: saved.panes,
             collectors: BTreeMap::new(),
+            servers: Servers::default(),
+            marks_awaiting: BTreeMap::new(),
+            told: BTreeSet::new(),
             hosts: BTreeMap::new(),
             host_errors: BTreeMap::new(),
             restored: BTreeSet::new(),
@@ -612,15 +619,19 @@ impl Reducer {
             self.collectors.remove(&host);
             self.hosts.remove(&host);
             self.host_errors.remove(&host);
-            if !self.board.forget(&host).is_empty() {
-                self.rows_changed();
-            }
+            self.marks_awaiting.remove(&host);
+            let step = Step {
+                forget: vec![host.clone()],
+                restart: self.servers.remove(&host),
+                ..Step::default()
+            };
+            self.apply_step(&step, &step.restart);
+            self.rows_changed();
         }
         for host in want {
             if !self.collectors.contains_key(&host) {
-                let target = (host != "local").then(|| host.clone());
                 self.collectors
-                    .insert(host.clone(), Collector::spawn(target, self.host_tx.clone()));
+                    .insert(host.clone(), Collector::of(&host, self.host_tx.clone()));
                 self.hosts.insert(host, "starting");
             }
         }
@@ -631,30 +642,114 @@ impl Reducer {
         if !self.hosts.contains_key(host) || self.hosts[host] == "stopped" {
             return;
         }
-        let changed = match event {
-            HostEvent::Failed(err) => self.stop_host(host, err),
-            event => match self.board.apply(host, event, chrono::Utc::now()) {
-                Ok(mut changed) => {
-                    self.note_host(host, event, &mut changed);
-                    changed
-                }
-                Err(err) => {
-                    if let Some(collector) = self.collectors.get(host) {
-                        collector.restart(host, &err, event);
+        let step = self.servers.take(host, event);
+        let to = self.servers.shown_as(host).unwrap_or(host).to_owned();
+        let mut changed = self.apply_step(&step, std::slice::from_ref(&to));
+        if to != host
+            && let Some(marks) = self.marks_awaiting.remove(&to)
+        {
+            changed.extend(self.board.restore(&to, &marks));
+        }
+        if !step.skip {
+            changed.extend(match event {
+                HostEvent::Failed(err) => self.stop_host(host, err),
+                event => match self.board.apply(host, event, chrono::Utc::now()) {
+                    Ok(mut changed) => {
+                        self.note_host(host, event, &mut changed);
+                        changed
                     }
-                    Vec::new()
-                }
-            },
-        };
+                    Err(err) => {
+                        if let Some(collector) = self.collectors.get(host) {
+                            collector.restart(host, &err, event);
+                        }
+                        Vec::new()
+                    }
+                },
+            });
+        }
         for warning in self.board.take_warnings() {
             eprintln!("{warning}");
         }
         if let Err(err) = state::append(&paths.transitions(), &self.board.take_transitions()) {
             eprintln!("serve: could not append transitions: {err}");
         }
-        if !changed.is_empty() {
+        if !changed.is_empty() || !step.hid.is_empty() || !step.restart.is_empty() {
             self.rows_changed();
         }
+    }
+
+    fn apply_step(&mut self, step: &Step, to: &[HostId]) -> Vec<(String, String)> {
+        let mut changed = Vec::new();
+        for name in &step.forget {
+            for to in to {
+                self.move_marks(name, to);
+            }
+            changed.extend(self.board.forget(name));
+        }
+        for (name, first) in &step.hid {
+            // What was saved for it before it was hidden is older than what will move to it.
+            self.restored.insert(name.clone());
+            self.hosts.insert(name.clone(), "up");
+            self.host_errors
+                .insert(name.clone(), format!("same Rex server as {first}"));
+            let said = format!("{name} reaches the same Rex server as {first}");
+            if self.told.insert(said.clone()) {
+                eprintln!("serve: {said}; its panes show under {first}");
+            }
+        }
+        for name in &step.restart {
+            self.host_errors.remove(name);
+            self.collectors
+                .insert(name.clone(), Collector::of(name, self.host_tx.clone()));
+        }
+        changed
+    }
+
+    fn move_marks(&mut self, from: &str, to: &str) {
+        let marks = self.board.memory().into_iter().filter_map(|(key, marks)| {
+            let block = key.strip_prefix(from)?.strip_prefix('/')?;
+            Some((format!("{to}/{block}"), marks))
+        });
+        self.marks_awaiting
+            .entry(to.to_owned())
+            .or_default()
+            .extend(marks);
+    }
+
+    fn names_besides(&self, host: &str) -> Vec<String> {
+        let others = self.servers.others(host).into_iter();
+        others.map(|(name, _)| name).collect()
+    }
+
+    fn also_named(&self) -> BTreeMap<&str, Vec<String>> {
+        let hosts = self.hosts.keys();
+        hosts
+            .map(|host| (host.as_str(), self.names_besides(host)))
+            .filter(|(_, others)| !others.is_empty())
+            .collect()
+    }
+
+    fn other_ids(&self, id: &favorites::Id) -> Vec<favorites::Id> {
+        let others = self.names_besides(&id.host).into_iter();
+        others
+            .map(|host| favorites::Id { host, ..id.clone() })
+            .collect()
+    }
+
+    fn ids_elsewhere(&self, row: &Row) -> Vec<favorites::Id> {
+        let own = favorites::Id::of(row);
+        own.map(|id| self.other_ids(&id)).unwrap_or_default()
+    }
+
+    fn position_under_any_name(&self, rows: &[Row], id: &str) -> Option<usize> {
+        rows.iter()
+            .position(|row| row.key == id || row.pane.block_id == id)
+            .or_else(|| {
+                let (host, block) = id.split_once('/')?;
+                let others = self.names_besides(host);
+                rows.iter()
+                    .position(|row| row.pane.block_id == block && others.contains(&row.pane.host))
+            })
     }
 
     /// A host's state from an event the board took: down, or up on a snapshot, restoring its
@@ -666,8 +761,13 @@ impl Reducer {
                 self.host_errors.insert(host.to_owned(), capped(reason));
             }
             HostEvent::Event(Event::Snapshot { .. }, _) => {
-                if self.restored.insert(host.to_owned()) {
-                    changed.extend(self.board.restore(host, &self.memory));
+                let first = self.restored.insert(host.to_owned());
+                let moved = self.marks_awaiting.remove(host);
+                // Before serve is ready nothing was on a board, so a name's own saved marks stand.
+                match moved.filter(|marks| !marks.is_empty() && (!first || self.announced)) {
+                    Some(marks) => changed.extend(self.board.restore(host, &marks)),
+                    None if first => changed.extend(self.board.restore(host, &self.memory)),
+                    None => {}
                 }
                 self.hosts.insert(host.to_owned(), "up");
                 self.host_errors.remove(host);
@@ -689,12 +789,7 @@ impl Reducer {
     fn sync_favorites(&mut self) {
         let Ok(paths) = Paths::find() else { return };
         let now = chrono::Utc::now();
-        let live: Vec<_> = self
-            .board
-            .rows(now)
-            .iter()
-            .filter_map(favorites::Id::of)
-            .collect();
+        let live = self.live_ids(now);
         if let Err(why) = favorites::touch(&paths.favorites(), &live, now.timestamp()) {
             eprintln!("warning: favorites: {why}");
         }
@@ -733,19 +828,39 @@ impl Reducer {
     }
 
     fn live_ids(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<favorites::Id> {
-        self.board
-            .rows(now)
-            .iter()
-            .filter_map(favorites::Id::of)
-            .collect()
+        let rows = self.board.rows(now);
+        let own = rows.iter().filter_map(favorites::Id::of);
+        own.flat_map(|id| {
+            let mut ids = self.other_ids(&id);
+            ids.push(id);
+            ids
+        })
+        .collect()
     }
 
     /// Marks the rows the rules, the extensions, the user's `*` mark and the letters they gave:
     /// `config` first, then `favorite`, and `letter` last among the sources.
     fn mark(&self, rows: &mut [Row]) {
-        self.marks.apply(rows);
+        self.marks.apply(rows, |host| self.names_besides(host));
         self.favorites.apply(rows);
+        for row in rows.iter_mut() {
+            let elsewhere = self.ids_elsewhere(row);
+            if !row.marked_by.iter().any(|by| by == favorites::FAVORITE)
+                && elsewhere.iter().any(|id| self.favorites.contains(id))
+            {
+                row.marked_by.push(favorites::FAVORITE.into());
+                row.marked = true;
+            }
+        }
         self.letters.apply(rows);
+        for row in rows.iter_mut().filter(|row| row.letter.is_none()) {
+            let elsewhere = self.ids_elsewhere(row);
+            row.letter = elsewhere.iter().find_map(|id| self.letters.of(id));
+            if row.letter.is_some() {
+                row.marked_by.push(letters::LETTER.into());
+                row.marked = true;
+            }
+        }
     }
 
     /// `mark set|clear|ls` and `jump @a`: what each says is in docs/cli.md.
@@ -753,16 +868,14 @@ impl Reducer {
         let now = chrono::Utc::now();
         let mut rows = self.board.rows(now);
         self.mark(&mut rows);
-        let at_key = key.map(|key| {
-            rows.iter()
-                .find(|row| row.key == key || row.pane.block_id == key)
-        });
+        let at_key = key.map(|key| self.position_under_any_name(&rows, key).map(|at| &rows[at]));
         if letter.is_some_and(|letter| !letter.is_ascii_lowercase()) {
             return error_line("USAGE", "a mark is a letter from a to z");
         }
         let row_of = |id: &favorites::Id| {
-            rows.iter()
-                .find(|row| favorites::Id::of(row).as_ref() == Some(id))
+            rows.iter().find(|row| {
+                favorites::Id::of(row).as_ref() == Some(id) || self.ids_elsewhere(row).contains(id)
+            })
         };
         let no_holder = |letter: char| {
             error_line(
@@ -809,8 +922,18 @@ impl Reducer {
                     );
                 };
                 let key = row.key.clone();
+                let elsewhere = self.other_ids(&id);
+                let replaced: Vec<_> = elsewhere
+                    .iter()
+                    .filter_map(|name| self.letters.of(name))
+                    .filter(|held| *held != letter)
+                    .collect();
                 match self.save_letter(now, |path, live| {
-                    letters::set(path, letter, &id, live, now.timestamp())
+                    for held in replaced {
+                        letters::clear(path, held, live, now.timestamp())?;
+                    }
+                    let moved = letters::set(path, letter, &id, live, now.timestamp())?;
+                    Ok(moved.filter(|from| !elsewhere.contains(from)))
                 }) {
                     Ok(moved) => json!({
                         "v": VERSION, "ok": true, "letter": letter.to_string(), "key": key,
@@ -900,15 +1023,16 @@ impl Reducer {
         let Ok(paths) = Paths::find() else {
             return error_line("ERROR", "no state dir");
         };
-        let live: Vec<_> = self
-            .board
-            .rows(now)
-            .iter()
-            .filter_map(favorites::Id::of)
-            .collect();
-        if let Err(why) = favorites::set(&paths.favorites(), id, on, &live, now.timestamp()) {
-            eprintln!("warning: favorites: {why}");
-            return error_line("ERROR", &why);
+        let live = self.live_ids(now);
+        let mut names = vec![id.clone()];
+        if !on {
+            names.extend(self.other_ids(id));
+        }
+        for name in &names {
+            if let Err(why) = favorites::set(&paths.favorites(), name, on, &live, now.timestamp()) {
+                eprintln!("warning: favorites: {why}");
+                return error_line("ERROR", &why);
+            }
         }
         let (favorites, bad) = Favorites::load(&paths.favorites());
         self.favorites = favorites;
@@ -1064,6 +1188,7 @@ impl Reducer {
             "rows": rows,
             "hosts": self.hosts,
             "host_errors": self.host_errors,
+            "also_named": self.also_named(),
             "config_problem": self.config_bad,
             "extensions": self.extensions.states,
             "fields": self.extensions.fields(),
@@ -1091,18 +1216,23 @@ impl Reducer {
                 self.subscribers.add(reply, self.ready());
                 return;
             }
-            Request::Seen { key, jump } => match split(&key) {
-                Some(row) if self.board.mark_seen(&row) => {
-                    if jump && self.jumps.last() != Some(&key) {
-                        self.jumps.push(key.clone());
-                        let extra = self.jumps.len().saturating_sub(2);
-                        self.jumps.drain(..extra);
+            Request::Seen { key, jump } => {
+                let rows = self.board.rows(chrono::Utc::now());
+                let at = self.position_under_any_name(&rows, &key);
+                let key = at.map_or(key, |at| rows[at].key.clone());
+                match split(&key) {
+                    Some(row) if self.board.mark_seen(&row) => {
+                        if jump && self.jumps.last() != Some(&key) {
+                            self.jumps.push(key.clone());
+                            let extra = self.jumps.len().saturating_sub(2);
+                            self.jumps.drain(..extra);
+                        }
+                        self.rows_changed();
+                        json!({ "v": VERSION, "ok": true, "key": key })
                     }
-                    self.rows_changed();
-                    json!({ "v": VERSION, "ok": true, "key": key })
+                    _ => error_line("NOT_FOUND", &format!("no pane {key}")),
                 }
-                _ => error_line("NOT_FOUND", &format!("no pane {key}")),
-            },
+            }
             Request::Next {
                 after,
                 back,
@@ -1191,13 +1321,9 @@ impl Reducer {
         let Some(key) = self.jumps.len().checked_sub(2).map(|i| &self.jumps[i]) else {
             return error_line("NOT_FOUND", "no previous jump yet");
         };
-        match self
-            .board
-            .rows(chrono::Utc::now())
-            .into_iter()
-            .find(|row| row.key == *key)
-        {
-            Some(row) => json!({ "v": VERSION, "row": row }),
+        let rows = self.board.rows(chrono::Utc::now());
+        match self.position_under_any_name(&rows, key) {
+            Some(at) => json!({ "v": VERSION, "row": rows[at] }),
             None => error_line("NOT_FOUND", "previous pane is gone"),
         }
     }
@@ -1236,10 +1362,7 @@ impl Reducer {
         if back {
             rows.reverse();
         }
-        let at = after.and_then(|id| {
-            rows.iter()
-                .position(|row| row.key == id || row.pane.block_id == id)
-        });
+        let at = after.and_then(|id| self.position_under_any_name(&rows, id));
         let pick = at.map_or(0, |i| (i + 1) % rows.len());
         json!({ "v": VERSION, "row": rows[pick] })
     }
