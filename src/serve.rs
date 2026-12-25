@@ -1329,11 +1329,13 @@ mod tests {
                 marked: false,
                 source: None,
             },
+            // An empty pane label, so that a `favorite` let through by a broken gate fails
+            // with USAGE instead of writing this fake pane to the real favorites.json.
             Request::Favorite {
                 host: "mini".into(),
                 session: "web".into(),
-                tab: "build".into(),
-                pane: "seat-a".into(),
+                tab: "shell".into(),
+                pane: String::new(),
                 on: true,
             },
             Request::Letter {
