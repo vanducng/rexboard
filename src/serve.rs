@@ -489,6 +489,8 @@ impl Reducer {
             let now = Instant::now();
             if self.rows_due.is_some_and(|due| now >= due) {
                 self.rows_due = None;
+                self.extensions
+                    .set_rows(&self.board.rows(chrono::Utc::now()));
                 self.subscribers.owe_all();
             }
             if self.subscribers.owed() {
@@ -638,7 +640,11 @@ impl Reducer {
     }
 
     fn host_event(&mut self, host: &str, event: &HostEvent, paths: &Paths) {
-        self.rows_cache = None;
+        // A title worth sending clears it in rows_changed; a spinner's frame must not, or a reader
+        // that stalled has every row built again for each one.
+        if !matches!(event, HostEvent::Event(Event::Title { .. }, _)) {
+            self.rows_cache = None;
+        }
         if !self.hosts.contains_key(host) || self.hosts[host] == "stopped" {
             return;
         }
@@ -1123,8 +1129,6 @@ impl Reducer {
 
     fn rows_changed(&mut self) {
         self.rows_cache = None;
-        self.extensions
-            .set_rows(&self.board.rows(chrono::Utc::now()));
         let now = Instant::now();
         self.rows_due.get_or_insert(now + DEBOUNCE);
         self.save_due.get_or_insert(now + SAVE_EVERY);
@@ -1492,6 +1496,42 @@ mod tests {
             answers.try_recv().is_ok(),
             "numbers does not read the board"
         );
+    }
+
+    #[test]
+    fn a_spinners_frame_leaves_the_rows_built_for_a_stalled_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            socket: dir.path().join("serve.sock"),
+            dir: dir.path().to_owned(),
+        };
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+        reducer.hosts.insert("mini".into(), "up");
+        let send = |reducer: &mut Reducer, line: Value| {
+            let (event, raw) = crate::event::parse(&line.to_string(), "test").unwrap();
+            reducer.host_event("mini", &HostEvent::Event(event, raw), &paths);
+        };
+        let title = |title: &str| {
+            json!({ "v": 1, "type": "title", "session_id": "session:api",
+                "block_id": "block:seat", "title": title })
+        };
+        let snapshot = json!({ "v": 1, "type": "snapshot", "sessions": [{
+            "session_id": "session:api", "label": "api", "windows": [{
+                "window_id": "window:api", "label": "main", "blocks": [{
+                    "block_id": "block:seat", "label": "seat-a", "title": "⠋ seat-a",
+                    "process": {}, "records": [] }] }] }] });
+        send(&mut reducer, snapshot);
+
+        reducer.rows_due = None;
+        reducer.rows_cache = Some("rows".into());
+        send(&mut reducer, title("⠙ seat-a"));
+        assert_eq!(reducer.rows_cache.as_deref(), Some("rows"), "not rebuilt");
+        assert!(reducer.rows_due.is_none(), "and nothing to send");
+
+        send(&mut reducer, title("✳ seat-a"));
+        assert!(reducer.rows_cache.is_none(), "idle now: built again");
+        assert!(reducer.rows_due.is_some(), "and sent");
     }
 
     #[test]

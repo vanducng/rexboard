@@ -171,6 +171,15 @@ impl Pane {
         self.source != "inferred" || self.harness.is_some()
     }
 
+    /// Whether `next` is this pane with only another frame of the working spinner in its title.
+    pub fn only_spun(&self, next: &Self) -> bool {
+        spinning(&self.title).is_some_and(|rest| spinning(&next.title) == Some(rest)) && {
+            let mut same = next.clone();
+            same.title.clone_from(&self.title);
+            same == *self
+        }
+    }
+
     pub fn in_tmux(&self) -> bool {
         self.tmux || self.process.as_deref() == Some("tmux")
     }
@@ -358,6 +367,14 @@ fn glyph(title: &str) -> Option<(&'static str, &str)> {
         }
         _ => None,
     }
+}
+
+/// The title after a frame of the working spinner; None for any other glyph, which says something.
+/// send.lua reads a tmux seat's title the same way.
+fn spinning(title: &str) -> Option<&str> {
+    glyph(title)
+        .filter(|(state, _)| *state == "working")
+        .map(|(_, rest)| rest)
 }
 
 pub(crate) fn title_state(title: &str) -> Option<&'static str> {

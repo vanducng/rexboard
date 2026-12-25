@@ -61,11 +61,27 @@ local function agent(name)
   end
   return false
 end
+-- What follows a frame of the working spinner (U+2800-28FF, ◐ or ◑), as pane.rs spinning reads it.
+-- In bytes, since Rex's Lua 5.1 has no utf8 library.
+local function spinning(title)
+  local b1, b2, b3 = title:byte(1, 3)
+  local braille = b1 == 226 and b2 and b2 >= 160 and b2 <= 163
+  local half = b1 == 226 and b2 == 151 and (b3 == 144 or b3 == 145)
+  if not braille and not half then return nil end
+  return (title:sub(4):gsub("^ ", ""))
+end
+-- The board may hold an older frame of the seat's spinner, and nothing else may differ. A frame
+-- with no name after it names no seat.
+local function same_title(live, held)
+  if live == held then return true end
+  local rest = spinning(held)
+  return rest ~= nil and rest ~= "" and spinning(live) == rest
+end
 local front = agent(fg.name) or agent(fg.argv0)
 -- A tmux seat's pane shows tmux; its title says which seat is on screen.
 if not front and fg.name == "tmux" and a.expect.title then
   local title = rex.block.call(term, "title", where)
-  front = title ~= nil and title.title == a.expect.title
+  front = title ~= nil and type(title.title) == "string" and same_title(title.title, a.expect.title)
 end
 -- OpenRig's `/bin/sh -c ... tmux attach` wrapper: input through Rex cannot be pinned to the
 -- pane's own tmux client, so it is refused.
