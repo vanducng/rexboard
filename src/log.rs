@@ -26,6 +26,8 @@ pub(crate) fn stderr(message: std::fmt::Arguments) {
 pub(crate) fn dated(message: &str) -> String {
     let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     message
+        .strip_suffix('\n')
+        .unwrap_or(message)
         .split('\n')
         .map(|line| format!("{at} {line}\n"))
         .collect()

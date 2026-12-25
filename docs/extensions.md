@@ -131,7 +131,7 @@ Anything else wrong drops only that part, and the rest is kept:
 
 Contract 1 stays 1: `mark` is an addition.
 
-serve logs to `serve.log` as `ext NAME: …`, each line with its time. A row or field problem is logged once. A run that fails is logged when the extension starts to fail, and again when the reason changes; when it works again, one line says after how long. The first 4 KiB of the adapter's stderr per run is logged, except when a failed run says the same, with the same reason, as the failed run before it. `rexboard ext test` prints everything.
+serve logs to `serve.log` as `ext NAME: …`, each line with its time. A row or field problem is logged once. A run that fails is logged when the extension starts to fail, and then each new reason once until it works again; one line then says after how long. The first 4 KiB of the adapter's stderr per run is logged, except when a failed run says the same, with the same reason, as the failed run before it. `rexboard ext test` prints everything.
 
 ## Actions
 

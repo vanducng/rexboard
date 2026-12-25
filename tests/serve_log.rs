@@ -140,6 +140,7 @@ fn every_line_is_dated_and_a_failing_extension_is_said_once_until_something_chan
         .command(&["serve"])
         .env("REXBOARD_TEST_VERSION", "0.0.1")
         .env("REXBOARD_TEST_PANIC", "1")
+        .env("RUST_BACKTRACE", "1")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -152,6 +153,8 @@ fn every_line_is_dated_and_a_failing_extension_is_said_once_until_something_chan
 
     let log = place.log();
     every_line_is_dated(&log);
+    let blank = log.lines().filter(|line| line.ends_with("Z ")).count();
+    assert_eq!(blank, 0, "lines with a time and nothing else: {log}");
     assert_eq!(place.says("ext fake: boom a, and more"), 1, "{log}");
     assert_eq!(place.says("ext fake: boom a"), 2, "{log}");
     assert_eq!(

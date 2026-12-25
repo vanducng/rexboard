@@ -48,6 +48,7 @@ Rust, under `src/`:
 | Module | Does |
 | --- | --- |
 | `src/main.rs`, `src/lib.rs` | `main.rs` parses the command line and reports errors; `lib.rs` dispatches each command |
+| `src/log.rs` | The time on each `serve.log` line: a crate-local `eprintln!` and a panic hook that date what serve says when its stderr is the log |
 | `src/cli.rs` | The clap surface: every command and flag. Help text is interface |
 | `src/error.rs` | The error type: a code, a message and `next_steps`, printed as JSON with `--json` |
 | `src/config.rs` | `config.toml` |
