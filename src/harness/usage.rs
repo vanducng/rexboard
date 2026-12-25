@@ -553,23 +553,24 @@ impl Live {
     }
 }
 
-/// The server's pid and the pane's id: one server's socket can have two names.
-pub type TmuxPane = (u32, String);
+/// A tmux server by its own name for its socket and its pid. Two servers can have one pid, in
+/// containers or one after the other.
+type Server = (String, u32);
 
-/// The pane that a usage file's key names, if it is a tmux one.
-pub fn tmux_pane(key: &str) -> Option<TmuxPane> {
-    let mut parts = key.strip_prefix("tmux:")?.rsplit(':');
-    let pane = parts.next()?;
-    Some((parts.next()?.parse().ok()?, pane.to_owned()))
+/// The server and the pane that a usage file's key names, if it is a tmux one.
+fn tmux_pane(key: &str) -> Option<(Server, &str)> {
+    let mut parts = key.strip_prefix("tmux:")?.rsplitn(3, ':');
+    let (pane, pid, socket) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(((socket.to_owned(), pid.parse().ok()?), pane))
 }
 
 /// What the tmux servers behind some clients say.
 #[derive(Debug, Default)]
 pub struct Tmux {
-    /// The pane each client shows, by the client's pid.
-    pub shown: BTreeMap<u32, TmuxPane>,
+    /// The usage key of the pane each client shows, by the client's pid.
+    pub shown: BTreeMap<u32, String>,
     /// Every pane, shown or not, of each server that answered.
-    panes: HashMap<u32, HashSet<String>>,
+    panes: HashMap<Server, HashSet<String>>,
     /// The sockets, by file name, whose server did not answer.
     silent: HashSet<String>,
     not_tmux: HashSet<u32>,
@@ -596,8 +597,9 @@ impl Tmux {
             let Some(path) = socket.to_str() else {
                 continue;
             };
-            let clients = "client #{pid} #{pane_id} #{client_pid}";
-            let panes = "pane #{pid} #{pane_id}";
+            // The socket by the server's own name for it, last as a path can have spaces.
+            let clients = "client #{pid} #{pane_id} #{client_pid} #{socket_path}";
+            let panes = "pane #{pid} #{pane_id} - #{socket_path}";
             let mut args = vec!["-S", path, "list-clients", "-F", clients];
             args.extend([";", "list-panes", "-a", "-F", panes]);
             args.extend([";", "display-message", "-p", "end"]);
@@ -612,21 +614,28 @@ impl Tmux {
     fn hear(&mut self, out: &str) -> Option<()> {
         let mut heard = Self::default();
         for line in out.strip_suffix("end")?.lines() {
-            let words: Vec<&str> = line.split(' ').collect();
-            match words[..] {
-                ["client", server, pane, client] => {
-                    let shown = (server.parse().ok()?, pane.to_owned());
-                    heard.shown.insert(client.parse().ok()?, shown);
+            let words: Vec<&str> = line.splitn(5, ' ').collect();
+            let [kind, pid, pane, client, socket] = words[..] else {
+                return None;
+            };
+            let socket = Path::new(socket).file_name()?.to_str()?;
+            match kind {
+                "client" => {
+                    let key = tmux_key(socket, pid, pane);
+                    heard.shown.insert(client.parse().ok()?, key);
                 }
-                ["pane", server, pane] => {
-                    let panes = heard.panes.entry(server.parse().ok()?).or_default();
+                "pane" => {
+                    let server = (socket.to_owned(), pid.parse().ok()?);
+                    let panes = heard.panes.entry(server).or_default();
                     panes.insert(pane.to_owned());
                 }
                 _ => return None,
             }
         }
         self.shown.append(&mut heard.shown);
-        self.panes.extend(heard.panes);
+        for (server, panes) in heard.panes {
+            self.panes.entry(server).or_default().extend(panes);
+        }
         Some(())
     }
 
@@ -637,18 +646,11 @@ impl Tmux {
             return true;
         };
         match self.panes.get(&server) {
-            Some(panes) => !panes.contains(&pane),
+            Some(panes) => !panes.contains(pane),
             // Its pid says nothing here when it runs in another pid namespace.
-            None if self.is_silent(key) => false,
-            None => self.not_tmux.contains(&server) || !exists(server),
+            None if self.silent.contains(&server.0) => false,
+            None => self.not_tmux.contains(&server.1) || !exists(server.1),
         }
-    }
-
-    fn is_silent(&self, key: &str) -> bool {
-        let socket = key
-            .strip_prefix("tmux:")
-            .and_then(|k| k.rsplitn(3, ':').nth(2));
-        socket.is_some_and(|socket| self.silent.contains(socket))
     }
 }
 
@@ -1441,10 +1443,10 @@ mod tests {
 
     #[test]
     fn a_tmux_client_is_joined_to_its_server_and_pane() {
-        let tmux = heard("client 1234 %3 4242\npane 1234 %3\nend").unwrap();
+        let tmux = heard("client 1234 %3 4242 /tmp/my dir/seats\nend").unwrap();
         assert_eq!(
             tmux.shown.get(&4242),
-            tmux_pane("tmux:default:1234:%3").as_ref(),
+            own_key(Some("/tmp/my dir/seats,1234,0"), Some("%3"), None).as_ref(),
             "the key the pane's own `rexboard usage` wrote"
         );
     }
@@ -1454,11 +1456,12 @@ mod tests {
         let mut tmux = Tmux::default();
         for part in [
             "",
-            "client 1234 %3 4242\npane 1234 %3",
-            "client 1234 %3 4242\npane 1234 %3\npane 12",
+            "client 1234 %3 4242 /tmp/s\npane 1234 %3 - /tmp/s",
+            "client 1234 %3 4242 /tmp/s\npane 1234 %3 - /tmp/s\npane 12",
             "no server running on /tmp/tmux-501/default",
-            "pane 1234 %3\nsomething else\nend",
-            "pane x %3\nend",
+            "pane 1234 %3 - /tmp/s\nsomething else\nend",
+            "pane x %3 - /tmp/s\nend",
+            "pane 1234 %3 - \nend",
         ] {
             assert_eq!(tmux.hear(part), None, "{part:?}");
             assert!(tmux.shown.is_empty() && tmux.panes.is_empty());
@@ -1499,15 +1502,24 @@ mod tests {
         assert!(!gone(Some(&silent), runs, "%5"), "nobody asked its server");
         assert!(gone(Some(&silent), ended, "%5"), "its server ended");
         let answered = heard(&format!(
-            "client {runs} %3 4242\npane {runs} %3\npane {runs} %5\nend"
+            "client {runs} %3 4242 /tmp/seats\npane {runs} %3 - /tmp/seats\n\
+             pane {runs} %5 - /tmp/seats\nend"
         ));
         assert!(
             !gone(answered.as_ref(), runs, "%5"),
             "in a window not shown"
         );
         assert!(gone(answered.as_ref(), runs, "%6"), "not in the answer");
-        let linked = answered.map(|tmux| tmux.is_gone(&format!("tmux:by-link:{runs}:%5")));
-        assert_eq!(linked, Some(false), "the same server by another name");
+        let other = answered.map(|tmux| tmux.is_gone(&format!("tmux:other:{runs}:%6")));
+        assert_eq!(other, Some(false), "another server with its pid");
+        let mut twins = Tmux::default();
+        for pane in ["%1", "%2"] {
+            twins.hear(&format!("pane 10 {pane} - /tmp/seats\nend"));
+        }
+        assert!(
+            !gone(Some(&twins), 10, "%1") && !gone(Some(&twins), 10, "%2"),
+            "two containers with one name and one pid"
+        );
         let reused = Tmux {
             not_tmux: HashSet::from([runs]),
             ..Tmux::default()

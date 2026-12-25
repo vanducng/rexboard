@@ -26,13 +26,15 @@ case "$*" in
 esac
 "#;
 
-/// The tmux that serve runs. A server named `fails` or `cut` answers badly.
+/// The tmux that serve runs. A server named `fails` or `cut` answers badly, and one named `ten-*`
+/// has pid 10, as in a container of its own.
 const TMUX: &str = r#"#!/bin/sh
 echo "$2" >>"$(dirname "$0")/tmux.log"
 unset XDG_STATE_HOME XDG_CONFIG_HOME
 case "$2" in
   */fails) exit 1 ;;
-  */cut) REAL "$@" | grep -v -e end -e ' %1$'; exit 0 ;;
+  */cut) REAL "$@" | grep -v -e end -e '^pane [0-9]* %1'; exit 0 ;;
+  */ten-*) REAL "$@" | sed -E 's/^(client|pane) [0-9]+ /\1 10 /'; exit 0 ;;
 esac
 exec REAL "$@"
 "#;
@@ -217,6 +219,27 @@ impl Place {
         self.file(key).exists()
     }
 
+    /// How many files serve has open between two scans.
+    fn open_files(&self) -> usize {
+        let serve = self.running.last().unwrap().id();
+        let count = || match std::fs::read_dir(format!("/proc/{serve}/fd")) {
+            Ok(files) => files.count(),
+            Err(_) => {
+                let list = Command::new("/usr/sbin/lsof")
+                    .args(["-p", &serve.to_string()])
+                    .output()
+                    .unwrap();
+                assert!(list.status.success(), "lsof of serve");
+                list.stdout.iter().filter(|&&b| b == b'\n').count()
+            }
+        };
+        let samples = (0..20).map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            count()
+        });
+        samples.min().unwrap()
+    }
+
     fn calls(&self, program: &str, about: &str) -> usize {
         std::fs::read_to_string(self.dir.path().join(format!("{program}.log")))
             .unwrap_or_default()
@@ -355,6 +378,72 @@ fn clients_that_reach_one_server_by_two_socket_names_both_show_their_figures() {
     for label in ["by-name", "by-link"] {
         eventually(label, || place.ctx(label) == 45);
     }
+}
+
+#[test]
+fn a_row_never_shows_the_figures_of_an_ended_server_whose_pid_its_own_has_now() {
+    let mut place = Place::new();
+    let server = place.server("seats");
+    place.client(&server, true);
+    place.idle(&server.key("%1"), 41);
+    for ended in ["older", "zold"] {
+        place.idle(&format!("tmux:{ended}:{}:%1", server.pid), 99);
+    }
+    place.serve();
+    eventually("the row's figure", || place.ctx("seats") != Value::Null);
+    assert_eq!(place.ctx("seats"), 41);
+}
+
+#[test]
+fn two_servers_with_one_pid_keep_their_own_figures_and_files() {
+    let mut place = Place::new();
+    let [a, b] = ["ten-a", "ten-b"].map(|name| place.server(name));
+    // `%2`, which only this one has.
+    let window = ["-L", "ten-a", "new-window", "-d", "sleep 300"];
+    assert!(
+        place
+            .command("tmux")
+            .args(window)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (server, ctx) in [(&a, 41), (&b, 77)] {
+        place.client(server, true);
+        for pane in ["%1", "%2"] {
+            place.idle(&format!("tmux:{}:10:{pane}", server.name), ctx);
+        }
+    }
+    place.serve();
+    eventually("the closed pane's file to go", || {
+        !place.has("tmux:ten-b:10:%2")
+    });
+    let seen = place.calls("tmux", "/ten-b");
+    eventually("another scan", || place.calls("tmux", "/ten-b") > seen + 1);
+    assert_eq!(
+        (place.ctx("ten-a"), place.ctx("ten-b")),
+        (json!(41), json!(77))
+    );
+    for key in ["tmux:ten-a:10:%1", "tmux:ten-a:10:%2", "tmux:ten-b:10:%1"] {
+        assert!(place.has(key), "{key}: its pane lives");
+    }
+}
+
+#[test]
+fn a_stuck_tmux_server_costs_serve_no_open_file_per_scan() {
+    let mut place = Place::new();
+    let server = place.server("stuck");
+    place.client(&server, true);
+    place.idle(&server.key("%1"), 51);
+    place.serve();
+    eventually("its figure", || place.ctx("stuck") == 51);
+    let before = place.open_files();
+    unsafe { libc::kill(server.pid, libc::SIGSTOP) };
+    let seen = place.calls("tmux", "/stuck");
+    eventually("three scans", || place.calls("tmux", "/stuck") >= seen + 4);
+    let after = place.open_files();
+    // One more for the call that waits now.
+    assert!(after <= before + 1, "{before} open files, then {after}");
 }
 
 #[test]

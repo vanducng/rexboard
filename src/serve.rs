@@ -378,7 +378,7 @@ fn watch_usage(
 ) {
     thread::spawn(move || {
         let mut files = usage::Files::default();
-        let mut shown: BTreeMap<u32, usage::TmuxPane> = BTreeMap::new();
+        let mut shown: BTreeMap<u32, String> = BTreeMap::new();
         loop {
             thread::sleep(USAGE_EVERY);
             let known = panes.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -399,16 +399,12 @@ fn watch_usage(
             shown.retain(|client, _| asked.contains(client));
             shown.extend(live.tmux.iter().flat_map(|tmux| tmux.shown.clone()));
             let kept = files.read(&state, first_snapshot.then_some(&live), chrono::Utc::now());
-            let in_tmux: BTreeMap<usage::TmuxPane, &Usage> = kept
-                .iter()
-                .filter_map(|(key, usage)| Some((usage::tmux_pane(key)?, usage)))
-                .collect();
             let by_row = panes
                 .iter()
                 .zip(clients)
                 .filter_map(|(pane, client)| {
                     let usage = match client {
-                        Some(client) => in_tmux.get(shown.get(&client)?).copied(),
+                        Some(client) => kept.get(shown.get(&client)?),
                         None if pane.is_tmux() => None,
                         None => kept.get(&pane.block),
                     };
