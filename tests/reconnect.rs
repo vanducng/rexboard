@@ -330,6 +330,18 @@ impl Board {
         }
     }
 
+    fn shows_within(&self, text: &str, time: Duration) {
+        let deadline = Instant::now() + time;
+        while !self.screen().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "no {text:?} within {time:?} on:\n{}",
+                self.screen()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn press(&mut self, keys: &str) {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
@@ -380,6 +392,37 @@ fn a_board_joins_a_serve_that_a_command_started() {
     place.run(&["ls"]);
     board.shows(SECOND);
     assert_eq!(place.starts(), 2, "the command's, and no other");
+}
+
+#[test]
+fn a_board_is_back_soon_after_a_serve_starts() {
+    let place = Place::new();
+    let board = Board::open(&place);
+    place.seat(SECOND);
+    place.run(&["serve", "--stop"]);
+    // Started as soon as the board has lost the last one, so a board that looks only now and then
+    // has its longest wait ahead of it.
+    board.shows("serve stopped");
+    place.run(&["ls"]);
+    board.shows_within(SECOND, Duration::from_secs(3));
+}
+
+#[test]
+fn a_board_waits_before_it_restarts_a_serve_it_had_joined() {
+    let place = Place::new();
+    let board = Board::open(&place);
+    place.run(&["serve", "--stop"]);
+    board.shows("serve stopped");
+    // Past the wait a board has from the start, so only losing the joined serve can set one.
+    place.no_start_for(PAST_THE_FIRST_START, 1);
+    place.seat(SECOND);
+    place.run(&["ls"]);
+    board.shows(SECOND);
+    place.seat(FIRST);
+    place.crash();
+    place.no_start_for(Duration::from_millis(1500), 2);
+    board.shows(FIRST);
+    assert_eq!(place.starts(), 3, "{}", place.log());
 }
 
 #[test]
