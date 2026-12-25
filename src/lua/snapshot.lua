@@ -10,8 +10,13 @@ local skip = {}
 for _, label in ipairs(rex.args and rex.args.exclude or {}) do skip[label] = true end
 local hosts = {}
 if not want or want == "local" then hosts[#hosts + 1] = on("local", rex) end
+local local_listed
 for _, label in ipairs(rex.servers()) do
-  if (not want or want == label) and not skip[label] then hosts[#hosts + 1] = on(label, rex.server(label)) end
+  if label == "local" then
+    local_listed = not skip[label]
+  elseif (not want or want == label) and not skip[label] then
+    hosts[#hosts + 1] = on(label, rex.server(label))
+  end
 end
 local version = rex.call("server.version")
-return { hosts = hosts, rex_version = version and version.rex_version }
+return { hosts = hosts, rex_version = version and version.rex_version, local_listed = local_listed }

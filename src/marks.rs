@@ -79,20 +79,22 @@ impl Marks {
         marks
     }
 
-    fn marks(&self, row: &Row) -> bool {
+    fn marks(&self, row: &Row, also_named: &[String]) -> bool {
         self.rules.iter().any(|Rule(checks)| {
-            checks
-                .iter()
-                .all(|(key, pattern)| key.value(row).is_some_and(|text| glob(pattern, text)))
+            checks.iter().all(|(key, pattern)| {
+                key.value(row).is_some_and(|text| glob(pattern, text))
+                    || *key == Key::Host && also_named.iter().any(|name| glob(pattern, name))
+            })
         })
     }
 
     /// Adds `config` to the sources of the rows a rule matches, ahead of the extensions the row
-    /// already names (a to z), and marks them.
-    pub fn apply(&self, rows: &mut [Row]) {
+    /// already names (a to z), and marks them. A `host` rule matches any name the row's host is
+    /// also known by.
+    pub fn apply(&self, rows: &mut [Row], also_named: impl Fn(&str) -> Vec<String>) {
         for row in rows {
             row.marked_by.retain(|source| source != CONFIG);
-            if self.marks(row) {
+            if self.marks(row, &also_named(&row.pane.host)) {
                 row.marked_by.insert(0, CONFIG.into());
             }
             row.marked = !row.marked_by.is_empty();
@@ -190,7 +192,7 @@ mod tests {
 
     fn marked(marks: &Marks) -> Vec<String> {
         let mut rows = rows();
-        marks.apply(&mut rows);
+        marks.apply(&mut rows, |_| Vec::new());
         rows.iter()
             .filter(|row| row.marked)
             .map(|row| row.key.clone())
@@ -295,7 +297,8 @@ mod tests {
         rows[1].marked = true;
         rows[3].marked_by = vec!["team".into()];
         rows[3].marked = true;
-        marks("[[mark]]\nblock = \"seat-a\"\n[[mark]]\nblock = \"claude\"").apply(&mut rows);
+        marks("[[mark]]\nblock = \"seat-a\"\n[[mark]]\nblock = \"claude\"")
+            .apply(&mut rows, |_| Vec::new());
         let got: Vec<_> = rows
             .iter()
             .map(|r| (r.marked, r.marked_by.clone()))
@@ -311,9 +314,10 @@ mod tests {
             ]
         );
         let mut again = rows.clone();
-        marks("[[mark]]\nblock = \"seat-a\"\n[[mark]]\nblock = \"claude\"").apply(&mut again);
+        marks("[[mark]]\nblock = \"seat-a\"\n[[mark]]\nblock = \"claude\"")
+            .apply(&mut again, |_| Vec::new());
         assert_eq!(again, rows, "applying twice changes nothing");
-        Marks::default().apply(&mut again);
+        Marks::default().apply(&mut again, |_| Vec::new());
         assert_eq!(
             again[1].marked_by,
             s(&["openrig", "team"]),
