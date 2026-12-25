@@ -553,15 +553,25 @@ impl Live {
     }
 }
 
-/// What the tmux servers behind some clients say. A pane is `tmux:<socket>:<server>:<pane>`, the
-/// key its usage file has.
+/// The server's pid and the pane's id: one server's socket can have two names.
+pub type TmuxPane = (u32, String);
+
+/// The pane that a usage file's key names, if it is a tmux one.
+pub fn tmux_pane(key: &str) -> Option<TmuxPane> {
+    let mut parts = key.strip_prefix("tmux:")?.rsplit(':');
+    let pane = parts.next()?;
+    Some((parts.next()?.parse().ok()?, pane.to_owned()))
+}
+
+/// What the tmux servers behind some clients say.
 #[derive(Debug, Default)]
 pub struct Tmux {
     /// The pane each client shows, by the client's pid.
-    pub shown: BTreeMap<u32, String>,
-    /// Every pane, shown or not, of each server that answered, by the server's pid: one server's
-    /// socket can have two names.
+    pub shown: BTreeMap<u32, TmuxPane>,
+    /// Every pane, shown or not, of each server that answered.
     panes: HashMap<u32, HashSet<String>>,
+    /// The sockets, by file name, whose server did not answer.
+    silent: HashSet<String>,
     not_tmux: HashSet<u32>,
 }
 
@@ -591,21 +601,22 @@ impl Tmux {
             let mut args = vec!["-S", path, "list-clients", "-F", clients];
             args.extend([";", "list-panes", "-a", "-F", panes]);
             args.extend([";", "display-message", "-p", "end"]);
-            if let Some(out) = crate::hook::tmux(&args) {
-                tmux.hear(&out, name);
+            let heard = crate::hook::tmux(&args).and_then(|out| tmux.hear(&out));
+            if heard.is_none() {
+                tmux.silent.insert(name.to_owned());
             }
         }
         tmux
     }
 
-    fn hear(&mut self, out: &str, socket: &str) -> Option<()> {
+    fn hear(&mut self, out: &str) -> Option<()> {
         let mut heard = Self::default();
         for line in out.strip_suffix("end")?.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words[..] {
                 ["client", server, pane, client] => {
-                    let key = tmux_key(socket, server, pane);
-                    heard.shown.insert(client.parse().ok()?, key);
+                    let shown = (server.parse().ok()?, pane.to_owned());
+                    heard.shown.insert(client.parse().ok()?, shown);
                 }
                 ["pane", server, pane] => {
                     let panes = heard.panes.entry(server.parse().ok()?).or_default();
@@ -622,14 +633,22 @@ impl Tmux {
     /// Whether this pane is known to be gone: its server ended, or answered without it. A server
     /// nobody asked may still have it.
     fn is_gone(&self, key: &str) -> bool {
-        let mut parts = key.rsplit(':');
-        let (Some(pane), Some(Ok(server))) = (parts.next(), parts.next().map(str::parse)) else {
+        let Some((server, pane)) = tmux_pane(key) else {
             return true;
         };
         match self.panes.get(&server) {
-            Some(panes) => !panes.contains(pane),
+            Some(panes) => !panes.contains(&pane),
+            // Its pid says nothing here when it runs in another pid namespace.
+            None if self.is_silent(key) => false,
             None => self.not_tmux.contains(&server) || !exists(server),
         }
+    }
+
+    fn is_silent(&self, key: &str) -> bool {
+        let socket = key
+            .strip_prefix("tmux:")
+            .and_then(|k| k.rsplitn(3, ':').nth(2));
+        socket.is_some_and(|socket| self.silent.contains(socket))
     }
 }
 
@@ -724,7 +743,8 @@ impl Procs {
 
     /// Notes a process by its name, and says whether it is a tmux client.
     fn note(&mut self, pid: u32, name: &str) -> bool {
-        if !name.contains("tmux") {
+        // tmux by another name still calls its server `NAME: server` on Linux.
+        if !name.contains("tmux") && !name.ends_with(": server") {
             self.not_tmux.insert(pid);
         }
         // `tmux: client` where a program can name itself, which is on Linux.
@@ -837,6 +857,7 @@ mod tests {
         assert!(procs.note(11, "tmux: client"));
         assert!(!procs.note(12, "tmux: server"));
         assert!(!procs.note(13, "sh"));
+        assert!(!procs.note(14, "mux: server"), "tmux by another name");
         assert_eq!(procs.not_tmux, HashSet::from([13]));
     }
 
@@ -1413,17 +1434,17 @@ mod tests {
         assert_eq!(own_key(None, None, Some("")), None);
     }
 
-    fn heard(out: &str, socket: &str) -> Option<Tmux> {
+    fn heard(out: &str) -> Option<Tmux> {
         let mut tmux = Tmux::default();
-        tmux.hear(out, socket).map(|()| tmux)
+        tmux.hear(out).map(|()| tmux)
     }
 
     #[test]
     fn a_tmux_client_is_joined_to_its_server_and_pane() {
-        let tmux = heard("client 1234 %3 4242\npane 1234 %3\nend", "default").unwrap();
+        let tmux = heard("client 1234 %3 4242\npane 1234 %3\nend").unwrap();
         assert_eq!(
-            tmux.shown,
-            BTreeMap::from([(4242, "tmux:default:1234:%3".to_owned())]),
+            tmux.shown.get(&4242),
+            tmux_pane("tmux:default:1234:%3").as_ref(),
             "the key the pane's own `rexboard usage` wrote"
         );
     }
@@ -1439,7 +1460,7 @@ mod tests {
             "pane 1234 %3\nsomething else\nend",
             "pane x %3\nend",
         ] {
-            assert_eq!(tmux.hear(part, "default"), None, "{part:?}");
+            assert_eq!(tmux.hear(part), None, "{part:?}");
             assert!(tmux.shown.is_empty() && tmux.panes.is_empty());
         }
     }
@@ -1477,10 +1498,9 @@ mod tests {
         let silent = Tmux::default();
         assert!(!gone(Some(&silent), runs, "%5"), "nobody asked its server");
         assert!(gone(Some(&silent), ended, "%5"), "its server ended");
-        let answered = heard(
-            &format!("client {runs} %3 4242\npane {runs} %3\npane {runs} %5\nend"),
-            "seats",
-        );
+        let answered = heard(&format!(
+            "client {runs} %3 4242\npane {runs} %3\npane {runs} %5\nend"
+        ));
         assert!(
             !gone(answered.as_ref(), runs, "%5"),
             "in a window not shown"
@@ -1571,7 +1591,7 @@ mod tests {
         assert_eq!(read.len(), 1, "{read:?}");
         assert_eq!(read["tmux:default:1234:%3"], usage);
         let live = Live {
-            tmux: heard("pane 1234 %3\nend", "default"),
+            tmux: heard("pane 1234 %3\nend"),
             ..Live::default()
         };
         let later = now + chrono::Duration::minutes(30);

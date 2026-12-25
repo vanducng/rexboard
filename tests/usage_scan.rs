@@ -130,26 +130,31 @@ impl Place {
 
     /// A Rex pane with a tmux client in it, under a wrapper as OpenRig runs one, or alone.
     fn client(&mut self, server: &Server, wrapped: bool) {
+        self.client_by(server.name, server.name, wrapped);
+    }
+
+    fn client_by(&mut self, socket: &str, label: &str, wrapped: bool) {
         let (after, process) = if wrapped {
             ("; exit", "sh")
         } else {
             ("", "tmux")
         };
         let exec = if wrapped { "" } else { "exec " };
-        let line = format!("{exec}tmux -L {} attach{after}", server.name);
+        let line = format!("{exec}tmux -L {socket} attach{after}");
         let mut cmd = self.command("/bin/sh");
         cmd.args(["-c", &line]);
-        let child = on_a_terminal(cmd);
         let attached = || {
             let out = self
                 .command("tmux")
-                .args(["-L", server.name, "list-clients"])
+                .args(["-L", socket, "list-clients"])
                 .output()
                 .unwrap();
-            !out.stdout.is_empty()
+            out.stdout.iter().filter(|&&b| b == b'\n').count()
         };
-        eventually("the client to attach", attached);
-        self.pane(server.name, process, child.id());
+        let before = attached();
+        let child = on_a_terminal(cmd);
+        eventually("the client to attach", || attached() > before);
+        self.pane(label, process, child.id());
         self.running.push(child);
     }
 
@@ -330,6 +335,25 @@ fn an_idle_tmux_panes_usage_stays_while_the_pane_lives() {
 }
 
 #[test]
+fn clients_that_reach_one_server_by_two_socket_names_both_show_their_figures() {
+    let mut place = Place::new();
+    let server = place.server("seats");
+    let sockets = std::fs::read_dir(place.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("seats").exists())
+        .unwrap();
+    std::os::unix::fs::symlink("seats", sockets.join("via-link")).unwrap();
+    place.client_by("seats", "by-name", true);
+    place.client_by("via-link", "by-link", true);
+    place.idle(&server.key("%1"), 45);
+    place.serve();
+    for label in ["by-name", "by-link"] {
+        eventually(label, || place.ctx(label) == 45);
+    }
+}
+
+#[test]
 fn a_tmux_server_that_does_not_answer_in_full_loses_no_file_and_holds_up_no_other() {
     let mut place = Place::new();
     let [healthy, stuck, fails, cut, alone] =
@@ -348,6 +372,10 @@ fn a_tmux_server_that_does_not_answer_in_full_loses_no_file_and_holds_up_no_othe
             place.idle(&server.key(pane), 52);
         }
     }
+    // As from a server whose pid is of another namespace: no process here has it.
+    let elsewhere = |server: &Server| format!("tmux:{}:{}:%0", server.name, ended());
+    let unseen = [&stuck, &fails, &cut].map(elsewhere);
+    unseen.iter().for_each(|key| place.idle(key, 53));
     eventually("the healthy server's closed pane's file to go", || {
         !place.has(&healthy.key("%9"))
     });
@@ -361,6 +389,9 @@ fn a_tmux_server_that_does_not_answer_in_full_loses_no_file_and_holds_up_no_othe
         }
     }
     assert!(place.has(&healthy.key("%0")) && place.has(&healthy.key("%1")));
+    for key in &unseen {
+        assert!(place.has(key), "{key}: its server did not answer");
+    }
     assert_eq!(place.ctx("stuck"), 52, "its client still shows that pane");
     assert_eq!(place.ctx("healthy"), 52);
     assert_eq!(place.calls("tmux", "/alone"), 0, "no client leads to it");
