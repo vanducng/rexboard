@@ -17,7 +17,10 @@ use crate::event::Event;
 use crate::extension::runner::Report;
 use crate::extension::running::Running;
 use crate::favorites::{self, Favorites};
-use crate::harness::usage::{self, Usage};
+use crate::harness::{
+    self,
+    usage::{self, Usage},
+};
 use crate::letters::{self, Letters};
 use crate::marks::Marks;
 use crate::state::{self, Lock, Paths, Record};
@@ -352,28 +355,30 @@ struct Reducer {
 struct UsagePane {
     row: String,
     block: String,
-    /// The foreground process, which is the tmux client or a wrapper around it.
+    /// The foreground process, which may be a tmux client or a wrapper around one.
     front: Option<u32>,
-    tmux_client: Option<u32>,
+    /// None too while the host is down, since what was in front then may not be now.
+    process: Option<String>,
 }
 
-/// Each pane's tmux client, found among the children of the wrapper it runs under when the
-/// foreground process is not tmux itself.
-fn with_clients(mut panes: Vec<UsagePane>, procs: &usage::Procs) -> Vec<UsagePane> {
-    for pane in &mut panes {
-        if pane.tmux_client.is_none() {
-            pane.tmux_client = pane.front.and_then(|front| procs.tmux_child(front));
-        }
+impl UsagePane {
+    /// Whether tmux itself is in front, so the pane's own block is not what it shows.
+    fn is_tmux(&self) -> bool {
+        self.front.is_some() && self.process.as_deref() == Some("tmux")
     }
-    panes
+
+    /// Any program may be a wrapper around a tmux client, but for an agent itself.
+    fn may_show_tmux(&self) -> bool {
+        self.front.is_some() && harness::name_of(None, self.process.as_deref(), "").is_none()
+    }
 }
 
 /// How often the usage files and tmux clients are read again.
 const USAGE_EVERY: Duration = Duration::from_secs(2);
 
-/// Reads the usage files off the reducer's thread, since joining a tmux seat runs `ps` and
-/// `tmux`, and sends each local row's usage whenever it is read. `panes` is None until this
-/// host's first snapshot, and while it is, no file is removed.
+/// Reads the usage files off the reducer's thread, since joining a tmux seat lists the host's
+/// processes and runs `tmux`, and sends each local row's usage whenever it is read. `panes` is
+/// None until this host's first snapshot, and while it is, no file is removed.
 fn watch_usage(
     state: std::path::PathBuf,
     panes: Arc<Mutex<Option<Vec<UsagePane>>>>,
@@ -381,38 +386,39 @@ fn watch_usage(
 ) {
     thread::spawn(move || {
         let mut files = usage::Files::default();
+        let mut shown: BTreeMap<u32, String> = BTreeMap::new();
         loop {
             thread::sleep(USAGE_EVERY);
             let known = panes.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let mut panes = known.clone().unwrap_or_default();
-            let any = usage::any_tmux(&state);
-            if any {
-                panes = with_clients(panes, &usage::Procs::read());
-            }
-            let pids: Vec<u32> = panes.iter().filter_map(|p| p.tmux_client).collect();
-            let asked = !pids.is_empty() && any;
-            let tmux = if asked {
-                usage::tmux_keys(&pids)
-            } else {
-                usage::Tmux::default()
-            };
-            let live: BTreeSet<String> = panes
+            let first_snapshot = known.is_some();
+            let panes = known.unwrap_or_default();
+            let look = panes.iter().any(UsagePane::may_show_tmux) && usage::any_tmux(&state);
+            let procs = look.then(usage::Procs::read).flatten();
+            let clients: Vec<Option<u32>> = panes
                 .iter()
-                .map(|p| p.block.clone())
-                .chain(tmux.shown.values().cloned())
-                .chain(tmux.panes.iter().cloned())
+                .map(|pane| procs.as_ref()?.client(pane.front?))
                 .collect();
-            // A tmux client that did not answer this time may show a live pane: keep every file.
-            let whole = known.is_some() && (!asked || tmux.shown.len() == pids.len());
-            let kept = files.read(&state, whole.then_some(&live), chrono::Utc::now());
+            let asked: Vec<u32> = clients.iter().flatten().copied().collect();
+            let live = usage::Live {
+                blocks: panes.iter().map(|pane| pane.block.clone()).collect(),
+                tmux: procs.map(|procs| usage::Tmux::ask(procs, &asked)),
+            };
+            if let Some(tmux) = &live.tmux {
+                // A client whose server did not answer this time still shows what it did.
+                shown.retain(|client, _| asked.contains(client));
+                shown.extend(tmux.shown.clone());
+            }
+            let kept = files.read(&state, first_snapshot.then_some(&live), chrono::Utc::now());
             let by_row = panes
                 .iter()
-                .filter_map(|pane| {
-                    let key = match pane.tmux_client {
-                        Some(pid) => tmux.shown.get(&pid)?,
-                        None => &pane.block,
+                .zip(clients)
+                .filter_map(|(pane, client)| {
+                    let usage = match client {
+                        Some(client) => kept.get(shown.get(&client)?),
+                        None if pane.is_tmux() => None,
+                        None => kept.get(&pane.block),
                     };
-                    Some((pane.row.clone(), kept.get(key)?.clone()))
+                    Some((pane.row.clone(), usage?.clone()))
                 })
                 .collect();
             if tx.send(Msg::Usage(by_row)).is_err() {
@@ -1171,16 +1177,14 @@ impl Reducer {
 
     /// The rows on serve's own host, for the usage watcher.
     fn local_panes(&self) -> Vec<UsagePane> {
+        let up = self.hosts.get("local") == Some(&"up");
         self.board
             .rows(chrono::Utc::now())
             .into_iter()
             .filter(|row| row.pane.host == "local")
             .map(|row| UsagePane {
                 front: row.pane.pid,
-                tmux_client: row
-                    .pane
-                    .pid
-                    .filter(|_| row.pane.process.as_deref() == Some("tmux")),
+                process: row.pane.process.filter(|_| up),
                 block: row.pane.block_id,
                 row: row.key,
             })
@@ -1741,26 +1745,50 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_under_a_wrapper_gets_the_tmux_client_below_it() {
-        let procs =
-            usage::Procs::parse("310 100 /bin/sh\n311 310 /usr/bin/tmux\n320 100 /bin/sh\n");
-        let pane = |row: &str, front, tmux_client| UsagePane {
-            row: row.into(),
-            block: format!("block:{row}"),
-            front,
-            tmux_client,
+    fn what_was_in_front_of_a_host_that_is_down_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().to_path_buf(),
+            socket: dir.path().join("serve.sock"),
         };
-        let panes = with_clients(
-            vec![
-                pane("wrapped", Some(310), None),
-                pane("bare", Some(320), None),
-                pane("direct", Some(900), Some(900)),
-                pane("none", None, None),
-            ],
-            &procs,
-        );
-        let clients: Vec<_> = panes.iter().map(|p| p.tmux_client).collect();
-        assert_eq!(clients, [Some(311), None, Some(900), None]);
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+        reducer.hosts.insert("local".into(), "starting");
+        let snapshot = json!({ "v": 1, "type": "snapshot", "sessions": [{
+            "session_id": "session:api", "label": "api", "windows": [{
+            "window_id": "window:api", "label": "main", "blocks": [{
+                "block_id": "block:seat", "label": "seat-a", "title": "",
+                "process": { "name": "claude", "pid": 310 }, "records": [] }] }] }] });
+        let (event, raw) = crate::event::parse(&snapshot.to_string(), "test").unwrap();
+        reducer.host_event("local", &HostEvent::Event(event, raw), &paths);
+        assert!(!reducer.local_panes()[0].may_show_tmux());
+        let down = HostEvent::Down {
+            reason: "gone".into(),
+            retry_in: Duration::from_secs(1),
+        };
+        reducer.host_event("local", &down, &paths);
+        assert!(reducer.local_panes()[0].may_show_tmux());
+    }
+
+    #[test]
+    fn only_an_agent_in_front_rules_out_a_tmux_client() {
+        let may = |front, process: Option<&str>| {
+            UsagePane {
+                row: "local/block:a".into(),
+                block: "block:a".into(),
+                front,
+                process: process.map(str::to_owned),
+            }
+            .may_show_tmux()
+        };
+        for wrapper in ["tmux", "dash", "sh", "bash", "zsh", "mosh", "node", ""] {
+            assert!(may(Some(310), Some(wrapper)), "{wrapper}");
+        }
+        assert!(may(Some(310), None), "a process nobody named");
+        for agent in ["claude", "2.1.207", "codex"] {
+            assert!(!may(Some(310), Some(agent)), "{agent}");
+        }
+        assert!(!may(None, Some("dash")), "no pid to look below");
     }
 
     #[test]

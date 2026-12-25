@@ -6,13 +6,15 @@
 pub mod install;
 pub mod report;
 
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::extension::runner::{exited, kill_group};
 use crate::harness::usage::{REPORT_ID as USAGE, Usage};
 use report::{fields, osc, turn_record, wrap};
 
@@ -338,7 +340,7 @@ fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
 
 const TMUX: [&str; 3] = ["tmux", "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"];
 
-pub(super) fn tmux(args: &[&str]) -> Option<String> {
+pub(crate) fn tmux(args: &[&str]) -> Option<String> {
     output(&TMUX, args)
 }
 
@@ -363,7 +365,7 @@ fn set_options(pane: &str, options: &[(&str, Option<&str>)]) -> Option<String> {
 
 /// The first of `exes` that starts, its output without the final newline if it succeeds within
 /// two seconds, as a hook must not hang its agent.
-fn output(exes: &[&str], args: &[&str]) -> Option<String> {
+pub(crate) fn output(exes: &[&str], args: &[&str]) -> Option<String> {
     run_first(exes, args).and_then(|(done, out)| done.then_some(out))
 }
 
@@ -374,41 +376,66 @@ fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
         else {
             continue;
         };
-        let mut pipe = child.stdout.take()?;
-        let (send, read) = std::sync::mpsc::channel();
-        // Read while it runs: a pipe holds about 64 KiB, and then the writer waits.
-        std::thread::spawn(move || {
-            let mut out = String::new();
-            let _ = send.send(pipe.read_to_string(&mut out).map(|_| out));
-        });
-        let limit = Duration::from_secs(2);
-        let started = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < limit => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        };
-        // Its own child can hold the pipe open after it exits, so the read is bounded too.
-        let left = limit
-            .saturating_sub(started.elapsed())
-            .max(Duration::from_millis(500));
-        let out = read.recv_timeout(left).ok()?.ok()?;
+        let ended = wait_and_read(&mut child);
+        if ended.is_none() {
+            // `tmux` may be a script that runs the real one as its child.
+            kill_group(child.id() as i32);
+            let _ = child.wait();
+        }
+        let (status, out) = ended?;
+        let out = String::from_utf8(out).ok()?;
         let out = out.strip_suffix('\n').unwrap_or(&out).to_owned();
         return Some((status.success(), out));
     }
     None
+}
+
+/// How `child` ended and all it wrote, or None after two seconds. The read never blocks: the pipe
+/// of a tmux client is also held by its server, which may be stuck, so it may not end.
+fn wait_and_read(child: &mut Child) -> Option<(ExitStatus, Vec<u8>)> {
+    use std::os::fd::AsRawFd;
+    let mut pipe = child.stdout.take()?;
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut deadline = Instant::now() + Duration::from_secs(2);
+    let (mut out, mut open, mut runs) = (Vec::new(), true, true);
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        if open {
+            match pipe.read(&mut chunk) {
+                Ok(0) => open = false,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return None,
+            }
+        }
+        if runs && exited(child.id() as i32) {
+            runs = false;
+            deadline = deadline.max(Instant::now() + Duration::from_millis(500));
+        }
+        if !open && !runs {
+            return Some((child.wait().ok()?, out));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if open {
+            let mut wait = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&raw mut wait, 1, 5) };
+        } else {
+            // It closes the pipe just before it exits.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// How long a write to a pane's tty may wait for room before it is dropped.
@@ -491,6 +518,39 @@ fn log(event: Option<&str>, pane: Option<&str>, action: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_past_its_limit_leaves_no_child_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // One that waits for its child, and one that leaves it holding the pipe.
+        for (name, then) in [("waits", "wait"), ("leaves", "exit 0")] {
+            let (exe, pid) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}.pid")),
+            );
+            let script = format!(
+                "#!/bin/sh\nsleep 30 &\necho $! >{}\n{then}\n",
+                pid.display()
+            );
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(output(&[exe.to_str().unwrap()], &[]), None, "{name}");
+            let child: i32 = std::fs::read_to_string(pid)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let runs = || unsafe { libc::kill(child, 0) == 0 };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while runs() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let left = runs();
+            unsafe { libc::kill(child, libc::SIGKILL) };
+            assert!(!left, "{name}: its child still runs");
+        }
+    }
 
     #[test]
     fn a_hook_is_quick_only_under_500_ms() {
