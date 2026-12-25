@@ -55,6 +55,14 @@ impl Paths {
 
     /// Brings what an older rexboard left with looser modes down to the documented ones.
     pub fn tighten(&self) {
+        if fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_symlink())
+            && fs::metadata(&self.dir).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+        {
+            eprintln!(
+                "serve: {} is a symlink, so its mode stays wider than 0700",
+                self.dir.display()
+            );
+        }
         tighten(&self.dir);
         let transitions = self.transitions();
         for file in [
@@ -119,16 +127,24 @@ pub(crate) fn create_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn tighten(path: &Path) {
-    let done = fs::symlink_metadata(path).and_then(|meta| {
-        let mode = meta.permissions().mode() & 0o7777;
-        let kept = mode & if meta.is_dir() { 0o700 } else { 0o600 };
-        if meta.is_symlink() || kept == mode {
-            return Ok(());
-        }
-        fs::set_permissions(path, fs::Permissions::from_mode(kept))
-    });
+    // Non-blocking, so opening a pipe does not wait for its writer.
+    let done = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|file| {
+            let meta = file.metadata()?;
+            let mode = meta.permissions().mode() & 0o7777;
+            let kept = mode & if meta.is_dir() { 0o700 } else { 0o600 };
+            if kept == mode {
+                return Ok(());
+            }
+            file.set_permissions(fs::Permissions::from_mode(kept))
+        });
+    // ELOOP is how O_NOFOLLOW refuses a symlink, which is left as it is.
     if let Err(err) = done
         && err.kind() != std::io::ErrorKind::NotFound
+        && err.raw_os_error() != Some(libc::ELOOP)
     {
         eprintln!("serve: could not set the mode of {}: {err}", path.display());
     }

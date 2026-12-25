@@ -184,6 +184,56 @@ fn serve_start_leaves_a_symlinked_usage_folder_and_its_files() {
 }
 
 #[test]
+fn serve_says_a_symlinked_state_folder_keeps_a_wider_mode_and_tightens_its_files() {
+    for (wide, said) in [(0o755, true), (0o700, false)] {
+        let home = Home::new();
+        fs::create_dir_all(home.at("elsewhere/usage")).unwrap();
+        fs::create_dir(home.at("state")).unwrap();
+        set_mode(&home.at("elsewhere"), wide);
+        put(&home.at("elsewhere/serve.log"), 0o664);
+        put(&home.at("elsewhere/usage/block-seat-a.json"), 0o664);
+        symlink(home.at("elsewhere"), home.at("state/rexboard")).unwrap();
+
+        home.start_serve("022");
+
+        assert_eq!(mode(&home.at("elsewhere")), wide);
+        assert_eq!(mode(&home.at("elsewhere/serve.log")), 0o600);
+        assert_eq!(mode(&home.at("elsewhere/usage/block-seat-a.json")), 0o600);
+        let log = fs::read_to_string(home.at("elsewhere/serve.log")).unwrap();
+        assert_eq!(
+            log.matches("is a symlink, so its mode stays").count(),
+            usize::from(said),
+            "{wide:o}: {log}"
+        );
+    }
+}
+
+#[test]
+fn serve_starts_past_a_pipe_and_a_file_it_cannot_open() {
+    let home = Home::new();
+    fs::create_dir_all(home.state("usage")).unwrap();
+    let pipe = home.state("transitions.jsonl.1");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    set_mode(&pipe, 0o664);
+    put(&home.state("usage/block-seat-a.lock"), 0o200);
+
+    home.start_serve("022");
+
+    assert_eq!(mode(&pipe), 0o600);
+    let log = fs::read_to_string(home.state("serve.log")).unwrap();
+    assert!(
+        log.contains("could not set the mode of") && log.contains("block-seat-a.lock"),
+        "{log}"
+    );
+}
+
+#[test]
 fn serve_logs_a_mode_it_cannot_change_and_still_starts() {
     let home = Home::new();
     fs::create_dir_all(home.state("usage")).unwrap();
