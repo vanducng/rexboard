@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::error::Result;
-use crate::extension::runner::kill_group;
+use crate::extension::runner::{exited, kill_group};
 use crate::harness::usage::{REPORT_ID as USAGE, Usage};
 use report::{fields, osc, turn_record, wrap};
 
@@ -402,7 +402,7 @@ fn wait_and_read(child: &mut Child) -> Option<(ExitStatus, Vec<u8>)> {
     let mut pipe = child.stdout.take()?;
     unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     let mut deadline = Instant::now() + Duration::from_secs(2);
-    let (mut out, mut open, mut status) = (Vec::new(), true, None);
+    let (mut out, mut open, mut runs) = (Vec::new(), true, true);
     let mut chunk = [0; 16 * 1024];
     loop {
         if open {
@@ -414,25 +414,26 @@ fn wait_and_read(child: &mut Child) -> Option<(ExitStatus, Vec<u8>)> {
                 Err(_) => return None,
             }
         }
-        if status.is_none() {
-            status = child.try_wait().ok()?;
-            if status.is_some() {
-                deadline = deadline.max(Instant::now() + Duration::from_millis(500));
-            }
+        if runs && exited(child.id() as i32) {
+            runs = false;
+            deadline = deadline.max(Instant::now() + Duration::from_millis(500));
         }
-        match status {
-            Some(status) if !open => return Some((status, out)),
-            _ if Instant::now() >= deadline => return None,
-            _ if open => {
-                let mut wait = libc::pollfd {
-                    fd: pipe.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                unsafe { libc::poll(&raw mut wait, 1, 5) };
-            }
+        if !open && !runs {
+            return Some((child.wait().ok()?, out));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if open {
+            let mut wait = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&raw mut wait, 1, 5) };
+        } else {
             // It closes the pipe just before it exits.
-            _ => std::thread::sleep(Duration::from_millis(1)),
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

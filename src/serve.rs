@@ -395,9 +395,11 @@ fn watch_usage(
                 blocks: panes.iter().map(|pane| pane.block.clone()).collect(),
                 tmux: procs.map(|procs| usage::Tmux::ask(procs, &asked)),
             };
-            // A client whose server did not answer this time still shows what it did.
-            shown.retain(|client, _| asked.contains(client));
-            shown.extend(live.tmux.iter().flat_map(|tmux| tmux.shown.clone()));
+            if let Some(tmux) = &live.tmux {
+                // A client whose server did not answer this time still shows what it did.
+                shown.retain(|client, _| asked.contains(client));
+                shown.extend(tmux.shown.clone());
+            }
             let kept = files.read(&state, first_snapshot.then_some(&live), chrono::Utc::now());
             let by_row = panes
                 .iter()

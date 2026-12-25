@@ -246,9 +246,9 @@ pub fn run_once_with(
     contract::parse(&out, ext, &keys)
 }
 
-/// Whether the adapter has exited, without reaping it: until it is reaped its pid still names
+/// Whether a child has exited, without reaping it: until it is reaped its pid still names
 /// its process group, so the group can be killed without reaching a process that reused the pid.
-pub(super) fn exited(pid: i32) -> bool {
+pub(crate) fn exited(pid: i32) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &raw mut info, flags) };

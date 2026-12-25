@@ -1603,7 +1603,7 @@ mod tests {
         assert_eq!(read.len(), 1, "{read:?}");
         assert_eq!(read["tmux:default:1234:%3"], usage);
         let live = Live {
-            tmux: heard("pane 1234 %3\nend"),
+            tmux: Some(heard("pane 1234 %3 - /tmp/default\nend").unwrap()),
             ..Live::default()
         };
         let later = now + chrono::Duration::minutes(30);
