@@ -218,6 +218,42 @@ fn a_log_renamed_under_a_live_serve_gets_its_lines_back() {
 }
 
 #[test]
+fn a_serve_started_on_the_older_log_dates_its_lines_and_moves_to_the_log() {
+    let place = Place::new();
+    place.append_filler("serve.log", 0);
+    let older = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(place.file("serve.log.1"))
+        .unwrap();
+    let mut serve = place
+        .command(&["serve", "--foreground"])
+        .stdout(older.try_clone().unwrap())
+        .stderr(older)
+        .spawn()
+        .unwrap();
+    let pid = serve.id();
+    let exit = std::thread::spawn(move || serve.wait().unwrap());
+    wait_for("the first line", || {
+        place.read("serve.log.1").contains(" listening on ")
+    });
+    let first = place.read("serve.log.1");
+    assert!(
+        first.contains(&format!("Z serve {pid} listening on ")),
+        "{first}"
+    );
+
+    place.append_filler("serve.log", LOG_MAX + 1);
+    wait_for("serve to roll the log it moved to", || {
+        place.read("serve.log.1").len() > LOG_MAX
+    });
+    place.ok(&["serve", "--stop"]);
+    assert!(exit.join().unwrap().success());
+    let stopped = format!("Z serve {pid} stopped");
+    assert!(place.log().contains(&stopped), "{}", place.log());
+}
+
+#[test]
 fn the_restart_after_a_crash_keeps_an_over_limit_log() {
     let place = Place::new();
     place.ok(&["serve"]);

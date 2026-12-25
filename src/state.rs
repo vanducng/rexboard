@@ -270,9 +270,13 @@ fn ps(pid: i32, fields: &str) -> std::result::Result<String, String> {
 
 /// Under systemd an orphan goes to the user's own manager, not to init.
 fn user_manager(pid: i32) -> bool {
-    let uid = unsafe { libc::getuid() }.to_string();
-    ps(pid, "uid=,ppid=,comm=")
-        .is_ok_and(|line| line.split_whitespace().eq([uid.as_str(), "1", "systemd"]))
+    let uid = unsafe { libc::getuid() };
+    ps(pid, "uid=,ppid=,comm=").is_ok_and(|line| is_user_manager(&line, uid))
+}
+
+fn is_user_manager(line: &str, uid: u32) -> bool {
+    line.split_whitespace()
+        .eq([uid.to_string().as_str(), "1", "systemd"])
 }
 
 fn observer(pid: i32, previous: &Record) -> std::result::Result<(), String> {
@@ -420,6 +424,21 @@ mod tests {
         append(&path, &[gone()]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.len() > old.len() && text.contains("block:a"));
+    }
+
+    #[test]
+    fn only_this_users_own_systemd_may_have_adopted_an_observer() {
+        assert!(is_user_manager(" 1000     1 systemd", 1000));
+        for other in [
+            "1001 1 systemd",
+            "0 0 systemd",
+            "1000 4242 systemd",
+            "1000 1 rexboard",
+            "1000 1 systemd-run",
+            "",
+        ] {
+            assert!(!is_user_manager(other, 1000), "{other:?}");
+        }
     }
 
     #[test]

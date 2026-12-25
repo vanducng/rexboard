@@ -108,7 +108,7 @@ fn named(path: &Path) -> Option<(u64, u64)> {
 
 fn is_stderr(log: &Path) -> bool {
     let stderr = open_as(libc::STDERR_FILENO);
-    stderr.is_some() && named(log) == stderr
+    stderr.is_some() && (named(log) == stderr || named(&state::older(log)) == stderr)
 }
 
 #[cfg(test)]
