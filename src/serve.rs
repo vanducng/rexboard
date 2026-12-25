@@ -55,7 +55,8 @@ fn rescan_every() -> Duration {
     timer("REXBOARD_TEST_RESCAN_SECS", RESCAN)
 }
 
-/// `rows` waits this long at most for every host's first snapshot after serve starts.
+/// Every request answered from the board waits this long at most for every host's first
+/// snapshot after serve starts.
 const READY_WITHIN: Duration = Duration::from_secs(5);
 
 fn ready_within() -> Duration {
@@ -527,17 +528,7 @@ impl Reducer {
                 rescanned = now;
                 self.rescan();
             }
-            if self.ready() {
-                if !self.announced {
-                    // Subscribers that came before every host reported get rows now.
-                    self.announced = true;
-                    self.subscribers.owe_all();
-                }
-                // Also after the announce: a host rescan finds puts the board back to starting.
-                for (request, reply) in std::mem::take(&mut self.waiting) {
-                    self.request(request, reply);
-                }
-            }
+            self.drain_ready();
             let msg = match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -1015,6 +1006,22 @@ impl Reducer {
         self.save_due.get_or_insert(now + SAVE_EVERY);
     }
 
+    /// Answers what parked while the board was still filling. Runs on every ready pass, not
+    /// just the announce: a host rescan finds puts the board back to starting.
+    fn drain_ready(&mut self) {
+        if !self.ready() {
+            return;
+        }
+        if !self.announced {
+            // Subscribers that came before every host reported get rows now.
+            self.announced = true;
+            self.subscribers.owe_all();
+        }
+        for (request, reply) in std::mem::take(&mut self.waiting) {
+            self.request(request, reply);
+        }
+    }
+
     /// Every host has sent its first snapshot or failed, or serve has waited long enough.
     fn ready(&self) -> bool {
         self.hosts.values().all(|state| *state != "starting")
@@ -1073,6 +1080,7 @@ impl Reducer {
             | Request::Seen { .. }
             | Request::Next { .. }
             | Request::Favorite { .. }
+            | Request::Shown { .. }
                 if !self.ready() =>
             {
                 self.waiting.push((request, reply));
@@ -1299,6 +1307,97 @@ fn split(key: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_answer_read_from_the_board_waits_for_the_first_snapshot() {
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+        reducer.hosts.insert("mini".into(), "starting");
+        assert!(!reducer.ready(), "a starting host is not ready");
+
+        let key = || Some("mini/block:seat-a".to_owned());
+        let from_the_board = [
+            Request::Rows,
+            Request::Back,
+            Request::Seen {
+                key: key().unwrap(),
+                jump: false,
+            },
+            Request::Next {
+                after: None,
+                back: false,
+                marked: false,
+                source: None,
+            },
+            Request::Favorite {
+                host: "mini".into(),
+                session: "web".into(),
+                tab: "build".into(),
+                pane: "seat-a".into(),
+                on: true,
+            },
+            Request::Letter {
+                op: LetterOp::Set,
+                letter: Some('a'),
+                key: key(),
+            },
+            Request::Shown { n: 1 },
+        ];
+        let want = from_the_board.len();
+        for request in from_the_board {
+            let (reply, answers) = mpsc::sync_channel(1);
+            reducer.request(request, reply);
+            assert!(
+                answers.try_recv().is_err(),
+                "answered from a board that has had no snapshot: a pane that exists reads as gone"
+            );
+        }
+        assert_eq!(reducer.waiting.len(), want, "each one parked");
+
+        // `numbers` only records what a board drew, so it reads nothing and never parks.
+        let (reply, answers) = mpsc::sync_channel(1);
+        reducer.request(
+            Request::Numbers {
+                owner: 1,
+                keys: Some(Vec::new()),
+            },
+            reply,
+        );
+        assert!(
+            answers.try_recv().is_ok(),
+            "numbers does not read the board"
+        );
+    }
+
+    #[test]
+    fn a_request_parked_after_the_announce_is_still_answered() {
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+
+        // The announce has happened: every host serve knew about had reported.
+        reducer.hosts.insert("local".into(), "up");
+        reducer.drain_ready();
+        assert!(reducer.announced, "ready with one host up announces");
+
+        // rescan finds another host, so the board goes back to filling.
+        reducer.hosts.insert("mini".into(), "starting");
+        assert!(!reducer.ready(), "a starting host is not ready");
+
+        let (reply, answers) = mpsc::sync_channel(1);
+        reducer.request(Request::Rows, reply);
+        assert_eq!(reducer.waiting.len(), 1, "it parked rather than answering");
+        assert!(
+            answers.try_recv().is_err(),
+            "nothing is answered while the board is filling"
+        );
+
+        reducer.hosts.insert("mini".into(), "up");
+        reducer.drain_ready();
+        assert!(
+            reducer.waiting.is_empty() && answers.try_recv().is_ok(),
+            "the drain runs after the announce too, or this request hangs its caller forever"
+        );
+    }
 
     #[test]
     fn stalled_subscriber_ends_on_the_current_rows() {

@@ -153,7 +153,7 @@ One JSON request per line on the socket; every reply line carries `"v": 1`.
 
 | Request | Reply |
 | --- | --- |
-| `{"cmd":"rows"}` | `{"v":1,"rows":[ROW...],"hosts":{HOST:STATE},"host_errors":{HOST:WHY},"extensions":{...},"fields":[...]}`, with `config_problem` (see below). Right after serve starts, the reply waits up to 5s for every host's first snapshot |
+| `{"cmd":"rows"}` | `{"v":1,"rows":[ROW...],"hosts":{HOST:STATE},"host_errors":{HOST:WHY},"extensions":{...},"fields":[...]}`, with `config_problem` (see below) |
 | `{"cmd":"subscribe"}` | The same `rows` line now and on every change (at most every 100ms), plus `{"v":1,"heartbeat":true}` every second. Each subscriber has room for 4 lines; a reader that falls behind misses lines rather than growing serve, and the next `rows` line is a full snapshot again |
 | `{"cmd":"seen","key":"HOST/BLOCK_ID","jump":false}` | `{"v":1,"ok":true,"key":KEY}`. `jump: true` (from a jump) also makes it where `next` without `after` starts |
 | `{"cmd":"next","after":KEY,"back":false,"marked":false,"source":null}` | `{"v":1,"row":ROW}`: the next `needs_you` row after `after` (a key or a block id; else the last jump's pane; else the first), unseen rows first and all of them once every row is seen, wrapping; `back` goes the other way. With `marked: true` it walks the marked rows instead, in board order, seen or not, and answers `NO_MARKED_ROW` when none is; `source` (a name in `marked_by`, or `any`) keeps only the rows that source marked |
@@ -161,6 +161,8 @@ One JSON request per line on the socket; every reply line carries `"v": 1`.
 | `{"cmd":"back"}` | `{"v":1,"row":ROW}`: the pane the jump before the last one went to, for `jump -`; else `NOT_FOUND`, `no previous jump yet` or `previous pane is gone` |
 | `{"cmd":"stop"}` | `{"v":1,"ok":true}`, then serve saves and exits |
 | `{"cmd":"version"}` | `{"v":1,"rexboard":"0.9.0"}`, answered at once. Every client asks first and replaces a serve older than itself. A serve that answers `USAGE` predates the question, so it counts as older |
+
+Right after serve starts, every request answered from the board (`rows`, `subscribe`, `seen`, `next`, `favorite`, `back` and `letter`) waits up to 5s for every host's first snapshot, so a pane that exists is never answered `NOT_FOUND`, and `next` never says nobody needs you, by a board that has not loaded yet. `stop` and `version` are answered at once.
 
 In the `rows` reply, `STATE` is `starting`, `up`, `down` or `stopped`, and `host_errors` says why for a host that is down or stopped, until it is up again. `config_problem` is `{short, why, last_good}` while serve cannot read `config.toml` (`short` is the top bar's `config.toml bad: line 12`, `why` the warning `ls` prints, `last_good` whether serve had read a good file, so it keeps those settings, or runs on defaults), else `null`; serve keeps its last good `[hosts] exclude`, models and mark rules meanwhile and logs the problem once. `extensions` is each extension's last run, and `fields` the declared fields (`{id, name, title}`) in `enabled` order, sent before any run so the board can show them.
 
