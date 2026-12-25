@@ -9,7 +9,7 @@ local api = remote and rex.server(a.host) or rex
 local function remote_app()
   local me, err = api.call("server.whoami")
   local node = me and me.principal and me.principal.node
-  if not node and not a.app_client then
+  if not node and (err or not a.app_client) then
     return nil, fail("server.whoami", err or ("no Tailscale identity on " .. a.host))
   end
   local list, lerr = api.call("client.list")
@@ -18,8 +18,8 @@ local function remote_app()
   if not node then
     local unix, named = {}, {}
     for _, c in ipairs(apps) do
-      -- A client that reached this server over its tailnet belongs to some other machine's node,
-      -- so only a unix connection can be the app this machine drives.
+      -- A tailnet client belongs to another node, so it is never ours; a unix one may be this
+      -- machine's app through the forward or the server's own app, which is why `client` picks.
       if c.principal and c.principal.transport == "unix" then
         unix[#unix + 1] = c
         if c.client_id == a.app_client then return { c } end
@@ -27,7 +27,7 @@ local function remote_app()
       end
     end
     if #named > 0 then return named end
-    return nil, { ok = false, code = "no_client",
+    return nil, { ok = false, code = "no_client", host = a.host,
       error = "no Rex app client named " .. a.app_client .. " on " .. a.host,
       labels = labels(unix) }
   end

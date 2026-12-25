@@ -571,18 +571,28 @@ fn a_jump_to_a_host_reached_without_tailscale_takes_the_app_client_names() {
     );
     assert_eq!(
         jump("remote-ssh-unknown-label"),
-        "code=no_client labels=MacBookPro error=no Rex app client named nope on mini",
+        "code=no_client labels=MacBookPro error=no Rex app client named nope on mini host=mini",
         "a label nothing answers to is told apart from no app at all, and lists what there is"
     );
     assert_eq!(
         jump("remote-ssh-label-only-on-another-node"),
-        "code=no_client labels= error=no Rex app client named MacBookPro on mini",
+        "code=no_client labels= error=no Rex app client named MacBookPro on mini host=mini",
         "a label on another machine's connection is never this machine's app"
     );
     assert_eq!(
         jump("remote-node-wins-over-named-app"),
         "ok performed=mine:ok",
         "a host with a Tailscale node keeps the node path, whether or not `client` is set"
+    );
+    let failed = jump("remote-whoami-fails-with-a-named-app");
+    assert!(
+        failed.starts_with("step=server.whoami") && failed.contains("deadline exceeded"),
+        "a whoami that fails is not a host without a node: naming an app must not switch \
+         whichever unix app carries the label, and the real reason must survive: {failed}"
+    );
+    assert!(
+        !failed.contains("performed=minis-own"),
+        "no app was asked: {failed}"
     );
 }
 
