@@ -88,6 +88,8 @@ struct Entry {
     turn_started: Option<DateTime<Utc>>,
     last_turn: Option<i64>,
     seen: bool,
+    /// The result `seen` and the ages belong to; None while the pane shows none.
+    report: Option<Report>,
     stale: bool,
     ext: BTreeMap<String, String>,
     /// The extensions whose last answer marks the row, a to z.
@@ -188,6 +190,61 @@ pub struct Memory {
     pub turn_started: Option<String>,
     pub last_turn: Option<i64>,
     pub seen: bool,
+    /// None in a file from a version that did not keep it: the result counts as unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
+}
+
+/// Which `done`, `blocked` or `error` a pane shows: when Rex got it and a hash of its message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    at: Option<String>,
+    /// None when the message tells no two results apart.
+    msg_hash: Option<String>,
+}
+
+impl Report {
+    fn of(pane: &Pane) -> Option<Self> {
+        is_result(&pane.state).then(|| Self {
+            at: pane.updated_at.clone(),
+            msg_hash: msg_hash(pane),
+        })
+    }
+
+    /// Either is enough: a hook replay has a new time, a late final message the old one.
+    fn covers(&self, pane: &Pane) -> bool {
+        self.same_time(pane) || self.msg_hash.is_some() && self.msg_hash == msg_hash(pane)
+    }
+
+    fn same_time(&self, pane: &Pane) -> bool {
+        let (a, b) = (self.at.as_deref(), pane.updated_at.as_deref());
+        let time = |at: Option<&str>| DateTime::parse_from_rfc3339(at?).ok();
+        match (time(a), time(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => a == b,
+        }
+    }
+
+    /// The report to hold once `pane` is covered. One time keeps its first message: Claude's hook
+    /// writes the next turn's just before the next `done`, which must not match it.
+    fn or_newer(held: Option<Self>, pane: &Pane) -> Option<Self> {
+        held.filter(|report| report.same_time(pane))
+            .or_else(|| Self::of(pane))
+    }
+}
+
+fn is_result(state: &str) -> bool {
+    matches!(state, "done" | "blocked" | "error")
+}
+
+/// FNV-1a, so state.json holds across builds. None for no message, or the `Done` a hook sends
+/// when it has none.
+fn msg_hash(pane: &Pane) -> Option<String> {
+    let msg = pane.msg.as_deref().filter(|msg| *msg != "Done")?;
+    let hash = msg.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Some(format!("{hash:016x}"))
 }
 
 /// One state change, appended to `transitions.jsonl`.
@@ -383,13 +440,18 @@ impl Board {
             if prev.src.fallback.is_some() {
                 entry.src.fallback.clone_from(&prev.src.fallback);
                 let pane = self.derive(host, &self.rows[key].src);
-                self.rows.get_mut(key).expect("listed row").pane = pane;
+                let entry = self.rows.get_mut(key).expect("listed row");
+                entry.report = Report::of(&pane);
+                entry.seen = !is_result(&pane.state);
+                entry.pane = pane;
             }
         }
         for (key, prev) in old {
             if let Some(entry) = self.rows.get_mut(&key)
                 && (&entry.pane.state, &entry.pane.kind) == (&prev.pane.state, &prev.pane.kind)
+                && prev.report.as_ref().is_none_or(|r| r.covers(&entry.pane))
             {
+                entry.report = Report::or_newer(prev.report, &entry.pane);
                 entry.since = prev.since;
                 entry.since_estimated = prev.since_estimated;
                 entry.turn_started = prev.turn_started;
@@ -449,7 +511,8 @@ impl Board {
                 || seeded && (reported.is_none() || pane.state == "working"),
             turn_started: (pane.state == "working").then_some(since),
             last_turn: None,
-            seen: !matches!(pane.state.as_str(), "done" | "blocked" | "error"),
+            seen: !is_result(&pane.state),
+            report: Report::of(&pane),
             stale: false,
             ext: BTreeMap::new(),
             ext_marks: BTreeSet::new(),
@@ -474,7 +537,9 @@ impl Board {
         };
         edit(&mut entry.src);
         let pane = self.derive(host, &entry.src);
-        if (&pane.state, &pane.kind) != (&entry.pane.state, &entry.pane.kind) {
+        let entered = (&pane.state, &pane.kind) != (&entry.pane.state, &entry.pane.kind);
+        let new_result = entry.report.as_ref().is_some_and(|r| !r.covers(&pane));
+        if entered {
             self.transitions.push(Transition {
                 at: stamp(now),
                 host: host.to_owned(),
@@ -483,6 +548,8 @@ impl Board {
                 to: pane.state.clone(),
                 kind: pane.kind.clone(),
             });
+        }
+        if entered || new_result {
             let was_working = entry.pane.state == "working";
             entry.since = now;
             entry.since_estimated = false;
@@ -499,6 +566,9 @@ impl Board {
                 }
                 _ => {}
             }
+            entry.report = Report::of(&pane);
+        } else {
+            entry.report = Report::or_newer(entry.report, &pane);
         }
         entry.pane = pane;
         entry.stale = false;
@@ -596,20 +666,23 @@ impl Board {
                     turn_started: e.turn_started.map(stamp),
                     last_turn: e.last_turn,
                     seen: e.seen,
+                    report: e.report.clone(),
                 };
                 (format!("{}/{}", e.pane.host, e.pane.block_id), memory)
             })
             .collect()
     }
 
-    /// Puts back what a restart kept for `host`'s panes whose state and kind did not change.
+    /// Puts back what a restart kept for `host`'s panes whose state, kind and result did not change.
     pub fn restore(&mut self, host: &str, memory: &BTreeMap<String, Memory>) -> Vec<RowKey> {
         let mut keys = Vec::new();
         for (key, entry) in self.rows.iter_mut().filter(|((h, _), _)| h == host) {
             let Some(m) = memory.get(&format!("{host}/{}", key.1)) else {
                 continue;
             };
-            if (&m.state, &m.kind) != (&entry.pane.state, &entry.pane.kind) {
+            if (&m.state, &m.kind) != (&entry.pane.state, &entry.pane.kind)
+                || m.report.as_ref().is_some_and(|r| !r.covers(&entry.pane))
+            {
                 continue;
             }
             let Ok(since) = DateTime::parse_from_rfc3339(&m.since) else {
@@ -624,6 +697,7 @@ impl Board {
                 .map(|t| t.with_timezone(&Utc));
             entry.last_turn = m.last_turn;
             entry.seen = m.seen;
+            entry.report = Report::or_newer(m.report.clone(), &entry.pane);
             keys.push(key.clone());
         }
         keys
@@ -879,6 +953,273 @@ mod tests {
         let b = row(&board, "block:b");
         assert_eq!(b.since, stamp(at(25)));
         assert!(!b.seen);
+    }
+
+    const SEAT: &str = "block:seat";
+
+    fn report(state: &str, msg: Option<&str>, updated_at: &str) -> Value {
+        json!({ "state": state, "app": "claude-code", "msg": msg, "updated_at": updated_at })
+    }
+
+    fn turn(msg: &str, updated_at: &str) -> Value {
+        json!({ "id": "turn", "state": "done", "app": "claude-code", "msg": msg,
+            "updated_at": updated_at })
+    }
+
+    fn seat(records: Value) -> HostEvent {
+        snapshot(
+            json!([{ "block_id": SEAT, "label": "seat-a", "title": "", "process": {},
+            "records": records }]),
+        )
+    }
+
+    fn status(record: Value) -> HostEvent {
+        let id = record["id"].as_str().unwrap_or_default().to_owned();
+        line(
+            &json!({ "v": 1, "type": "status", "session_id": "session:api", "block_id": SEAT,
+                "record_id": id, "record": record })
+            .to_string(),
+        )
+    }
+
+    /// A board whose seat has these records and was marked seen.
+    fn handled(records: Value) -> Board {
+        let mut board = Board::default();
+        board.apply("mini", &seat(records), at(0)).unwrap();
+        assert!(board.mark_seen(&("mini".to_owned(), SEAT.to_owned())));
+        board
+    }
+
+    /// serve down, then up again with the seat's records as they are now.
+    fn restarted(board: &Board, records: Value) -> Board {
+        let saved = serde_json::to_string(&board.memory()).unwrap();
+        let mut next = Board::default();
+        next.apply("mini", &seat(records), at(500)).unwrap();
+        next.restore("mini", &serde_json::from_str(&saved).unwrap());
+        next
+    }
+
+    /// The seat after a restart, after the host's next snapshot, and after a live report.
+    fn by_each_path(before: &Value, after: &Value) -> [(&'static str, Row); 3] {
+        let restarted = restarted(&handled(json!([before])), json!([after]));
+        let mut again = handled(json!([before]));
+        again.apply("mini", &seat(json!([after])), at(500)).unwrap();
+        let mut live = handled(json!([before]));
+        live.apply("mini", &status(after.clone()), at(500)).unwrap();
+        [
+            ("restart", row(&restarted, SEAT)),
+            ("snapshot", row(&again, SEAT)),
+            ("live", row(&live, SEAT)),
+        ]
+    }
+
+    const FIRST: &str = "2026-01-01T00:00:00Z";
+    const SECOND: &str = "2026-01-01T00:05:00Z";
+
+    #[test]
+    fn a_new_result_is_unseen_and_has_its_own_age() {
+        for (state, before, after) in [
+            ("done", Some("Tests pass"), Some("Docs pass")),
+            ("blocked", Some("Allow Bash?"), Some("Allow Edit?")),
+            ("error", Some("Overloaded"), Some("Rate limited")),
+            ("done", Some("Done"), Some("Done")),
+            ("done", None, None),
+            ("done", Some("Tests pass"), None),
+            ("done", None, Some("Tests pass")),
+        ] {
+            let paths = by_each_path(&report(state, before, FIRST), &report(state, after, SECOND));
+            for (path, row) in paths {
+                let what = format!("{path}: {state} {before:?} then {after:?}");
+                assert!(!row.seen, "{what}");
+                assert_eq!(row.group, Group::NeedsYou, "{what}");
+                let since = if path == "live" { at(500) } else { at(300) };
+                assert_eq!(row.since, stamp(since), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_reported_again_stays_seen_with_its_age() {
+        let first = report("done", Some("Tests pass"), FIRST);
+        for (what, after) in [
+            ("the same record", first.clone()),
+            ("a hook replay", report("done", Some("Tests pass"), SECOND)),
+            (
+                "the same time written another way",
+                report("done", Some("Tests pass"), "2026-01-01T02:00:00+02:00"),
+            ),
+        ] {
+            for (path, row) in by_each_path(&first, &after) {
+                assert!(row.seen, "{path}: {what}");
+                assert_eq!(row.since, stamp(at(0)), "{path}: {what}");
+            }
+        }
+        let bare = report("done", None, FIRST);
+        for (path, row) in by_each_path(&bare, &bare) {
+            assert!(row.seen, "{path}: the same record without a message");
+        }
+    }
+
+    #[test]
+    fn a_working_row_keeps_its_age_through_new_tool_calls() {
+        let paths = by_each_path(
+            &report("working", Some("Reading files"), FIRST),
+            &report("working", Some("Running tests"), SECOND),
+        );
+        for (path, row) in paths {
+            assert_eq!(row.since, stamp(at(0)), "{path}");
+            assert_eq!(row.turn_started, Some(stamp(at(0))), "{path}");
+            assert!(row.seen, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_final_message_in_its_own_record_is_not_a_second_result() {
+        let bare = report("done", None, FIRST);
+        let late = turn("Tests pass", "2026-01-01T00:00:00.040Z");
+        let mut live = handled(json!([bare]));
+        live.apply("mini", &status(late.clone()), at(1)).unwrap();
+        let mut again = handled(json!([bare]));
+        again
+            .apply("mini", &seat(json!([bare, late])), at(1))
+            .unwrap();
+        let restarted = restarted(&handled(json!([bare])), json!([bare, late]));
+        for (path, board) in [("live", live), ("snapshot", again), ("restart", restarted)] {
+            let row = row(&board, SEAT);
+            assert_eq!(row.pane.msg.as_deref(), Some("Tests pass"), "{path}");
+            assert!(row.seen, "{path}");
+            assert_eq!(row.since, stamp(at(0)), "{path}");
+        }
+    }
+
+    /// Claude's hook writes the turn's message just before Claude's own `done`, so for a moment
+    /// the next message stands beside the last `done`.
+    #[test]
+    fn a_second_result_is_new_though_its_message_came_before_its_done() {
+        let first = json!([
+            report("done", None, "2026-01-01T00:00:00.040Z"),
+            turn("Tests pass", FIRST)
+        ]);
+        let next_turn = turn("Docs pass", SECOND);
+        let between = json!([first[0], next_turn]);
+        let done = report("done", None, "2026-01-01T00:05:00.040Z");
+        let step = |board: &mut Board, event: &HostEvent| {
+            board.apply("mini", event, at(500)).unwrap();
+        };
+
+        let mut live = handled(first.clone());
+        step(&mut live, &status(next_turn.clone()));
+        let mut snapped = handled(first.clone());
+        step(&mut snapped, &seat(between.clone()));
+        let restarted = restarted(&handled(first), between);
+        for (path, mut board) in [
+            ("live", live),
+            ("snapshot between", snapped),
+            ("restart between", restarted),
+        ] {
+            step(&mut board, &status(done.clone()));
+            let row = row(&board, SEAT);
+            assert_eq!(row.pane.msg.as_deref(), Some("Docs pass"), "{path}");
+            assert!(!row.seen, "{path}");
+        }
+    }
+
+    /// The last `done` said nothing, so the next turn's message must not count as its own: that
+    /// would match the next `done` and hide it.
+    #[test]
+    fn a_result_without_a_message_never_takes_the_next_ones() {
+        let first = report("done", None, FIRST);
+        let next_turn = turn("Docs pass", SECOND);
+        let between = json!([first, next_turn]);
+        let done = status(report("done", None, "2026-01-01T00:05:00.040Z"));
+
+        let mut live = handled(json!([first]));
+        live.apply("mini", &status(next_turn), at(500)).unwrap();
+        let mut snapped = handled(json!([first]));
+        snapped
+            .apply("mini", &seat(between.clone()), at(500))
+            .unwrap();
+        let restarted = restarted(&handled(json!([first])), between);
+        for (path, mut board) in [
+            ("live", live),
+            ("snapshot between", snapped),
+            ("restart between", restarted),
+        ] {
+            assert!(row(&board, SEAT).seen, "{path}: no new done yet");
+            board.apply("mini", &done, at(501)).unwrap();
+            let row = row(&board, SEAT);
+            assert_eq!(row.pane.msg.as_deref(), Some("Docs pass"), "{path}");
+            assert!(!row.seen, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_unhandled_result_stays_unseen_when_a_snapshot_leaves_it_to_an_extension() {
+        use crate::extension::contract::Item;
+        let mut board = Board::default();
+        let native = json!([report("done", Some("Tests pass"), FIRST)]);
+        board.apply("mini", &seat(native), at(0)).unwrap();
+        let status = json!({ "state": "done", "kind": null, "msg": "Finished" });
+        let answer = BTreeMap::from([(
+            format!("mini/{SEAT}"),
+            Item {
+                status: Some(serde_json::from_value(status).unwrap()),
+                ..Item::default()
+            },
+        )]);
+        board.extension("fake", &answer, true, at(1));
+        assert!(!row(&board, SEAT).seen);
+        board.apply("mini", &seat(json!([])), at(2)).unwrap();
+        let row = row(&board, SEAT);
+        assert_eq!(
+            (row.pane.source.as_str(), row.pane.state.as_str()),
+            ("fake", "done")
+        );
+        assert!(!row.seen);
+        assert_eq!(row.group, Group::NeedsYou);
+    }
+
+    #[test]
+    fn a_new_result_marked_seen_stays_seen_in_turn() {
+        let mut board = handled(json!([report("done", Some("Tests pass"), FIRST)]));
+        let second = report("done", Some("Docs pass"), SECOND);
+        board
+            .apply("mini", &status(second.clone()), at(500))
+            .unwrap();
+        board.mark_seen(&("mini".to_owned(), SEAT.to_owned()));
+        assert!(row(&restarted(&board, json!([second])), SEAT).seen);
+    }
+
+    #[test]
+    fn state_json_keeps_a_hash_that_every_build_agrees_on_and_never_the_message() {
+        let board = handled(json!([report("done", Some("Tests pass"), FIRST)]));
+        let saved = serde_json::to_value(board.memory()).unwrap();
+        assert_eq!(
+            saved[format!("mini/{SEAT}")]["report"],
+            json!({ "at": FIRST, "msg_hash": "749c97f40b533317" })
+        );
+        assert!(!saved.to_string().contains("Tests pass"));
+    }
+
+    #[test]
+    fn memory_from_before_reports_were_kept_counts_as_unchanged() {
+        let old = json!({ format!("mini/{SEAT}"): { "state": "done", "kind": null,
+            "since": FIRST, "since_estimated": false, "turn_started": null, "last_turn": 60,
+            "seen": true } });
+        let mut board = Board::default();
+        let second = report("done", Some("Docs pass"), SECOND);
+        board
+            .apply("mini", &seat(json!([second])), at(500))
+            .unwrap();
+        board.restore("mini", &serde_json::from_value(old).unwrap());
+        let restored = row(&board, SEAT);
+        assert!(restored.seen, "an upgrade brings back no handled result");
+        assert_eq!(restored.since, stamp(at(0)));
+        let third = report("done", Some("Lint pass"), "2026-01-01T00:09:00Z");
+        assert!(
+            !row(&restarted(&board, json!([third])), SEAT).seen,
+            "and the next result is compared"
+        );
     }
 
     #[test]
