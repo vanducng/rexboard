@@ -1189,6 +1189,7 @@ impl Reducer {
         json!([
             self.hosts,
             self.host_errors,
+            self.also_named(),
             ran,
             self.extensions.fields(),
             self.extensions.actions(),
@@ -1627,6 +1628,27 @@ mod tests {
         assert!(sent(&|r| {
             r.hosts.remove("mbp");
         }));
+        // A second name of mini's server: hidden, so what happens to it changes no row.
+        let snapshot = json!({ "v": 1, "type": "snapshot", "server": "one", "sessions": [] });
+        assert!(sent(&|r| {
+            r.hosts.insert("mini-b".into(), "starting");
+            for host in ["mini", "mini-b"] {
+                r.host_event(host, &line(snapshot.clone()), &paths);
+            }
+            assert_eq!(r.servers.shown_as("mini-b"), Some("mini"));
+        }));
+        assert!(
+            sent(&|r| r.host_event("mini-b", &down("gone"), &paths)),
+            "a hidden name went down"
+        );
+        assert!(
+            !sent(&|r| r.host_event("mini-b", &down("gone"), &paths)),
+            "the same again"
+        );
+        assert!(
+            sent(&|r| r.servers.reached("studio", Some("one"))),
+            "one more name for that server"
+        );
         let ran = |ms| crate::extension::runner::RunState {
             ok: true,
             error: None,
