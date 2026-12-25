@@ -91,7 +91,8 @@ fn prepare_fake_tmux(
          case \"$pid\" in\n\
          999999901) echo \"999999902 $none ${FAKE_PS_PARENT:--bash}\" ;;\n\
          999999902) echo \"1 ${FAKE_PS_TTY:-$none} claude\" ;;\n\
-         *) echo \"999999901 $none /bin/sh -c rexboard\" ;;\n\
+         *) [ -z \"${FAKE_PS_SLOW-}\" ] || { sleep \"$FAKE_PS_SLOW\"; sleep \"$FAKE_PS_LATE\" & }\n\
+         echo \"999999901 $none /bin/sh -c rexboard\" ;;\n\
          esac\n",
     )
     .map_err(|err| err.to_string())?;
@@ -1298,6 +1299,8 @@ fn a_run_another_program_started_leaves_the_pane_it_inherited_alone() {
     let tty = path.strip_prefix("/dev/").unwrap();
     for nested in [
         "claude -p fix",
+        "node /opt/npm/@anthropic-ai/claude-code/cli.js -p fix",
+        "node /opt/npm/@anthropic-ai/claude-agent-sdk/cli.js -p fix",
         "codex -c a=b exec restart the app-server",
         "/opt/claude/versions/2.1.358 -p fix",
         "pi -p",
@@ -1330,6 +1333,9 @@ fn a_script_of_the_users_between_the_hook_and_its_agent_still_reports() {
         "codex app-server --listen",
         "codex -c model=x app-server",
         "codex --config a=b --enable c app-server --listen",
+        "codex -p review app-server",
+        "codex --cd e app-server",
+        "node /opt/hooks/cli.js",
     ] {
         let envs = [("FAKE_PS_PARENT", wrapper), ("FAKE_PS_TTY", tty)];
         let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
@@ -1350,6 +1356,22 @@ fn a_parent_with_a_very_long_command_line_still_reports() {
     // More than a pipe holds, as `claude -p` with a large prompt has; under one env string.
     let long = format!("python3 /opt/hooks/status.py {}", "word ".repeat(24_000));
     let envs = [("FAKE_PS_PARENT", long.as_str()), ("FAKE_PS_TTY", tty)];
+    let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
+    assert_eq!(said, "wrote done to the Rex pane");
+    assert!(drain(&mut master).contains("]7501;app=pi:state=done:"));
+}
+
+#[test]
+fn a_parent_that_answers_close_to_the_limit_is_still_read() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let (mut master, _slave, path) = pty();
+    let tty = path.strip_prefix("/dev/").unwrap();
+    let envs = [
+        ("FAKE_PS_SLOW", "1.7"),
+        ("FAKE_PS_LATE", "0.4"),
+        ("FAKE_PS_TTY", tty),
+    ];
     let said = in_rex(home, &["hook", "pi", "Stop"], "{}".into(), &envs);
     assert_eq!(said, "wrote done to the Rex pane");
     assert!(drain(&mut master).contains("]7501;app=pi:state=done:"));

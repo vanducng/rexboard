@@ -308,13 +308,23 @@ fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
         let Some(script) = args.find(|arg| !arg.starts_with('-')) else {
             return false;
         };
+        // Claude Code renames itself `claude`, but not with CLAUDE_CODE_DISABLE_TERMINAL_TITLE set.
+        if script.contains("/@anthropic-ai/claude-code/")
+            || script.contains("/@anthropic-ai/claude-agent-sdk/")
+        {
+            return true;
+        }
         program = base(script);
     }
     match program {
         // Options and their values can come before the subcommand.
         "codex" => {
-            args.find(|arg| matches!(*arg, "app-server" | "exec" | "e" | "review"))
-                != Some("app-server")
+            let mut takes_name = false;
+            args.find(|arg| {
+                let named = matches!(*arg, "-p" | "--profile" | "-C" | "--cd");
+                !std::mem::replace(&mut takes_name, named)
+                    && matches!(*arg, "app-server" | "exec" | "e" | "review")
+            }) != Some("app-server")
         }
         "pi" | "grok" => true,
         _ => {
@@ -390,8 +400,10 @@ fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
                 }
             }
         };
-        // Its own child can hold the pipe open after it exits, so the read shares the limit.
-        let left = limit.saturating_sub(started.elapsed());
+        // Its own child can hold the pipe open after it exits, so the read is bounded too.
+        let left = limit
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_millis(500));
         let out = read.recv_timeout(left).ok()?.ok()?;
         let out = out.strip_suffix('\n').unwrap_or(&out).to_owned();
         return Some((status.success(), out));
