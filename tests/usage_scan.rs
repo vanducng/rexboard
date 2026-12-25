@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -184,6 +185,9 @@ impl Place {
             .spawn()
             .unwrap();
         self.running.push(serve);
+        // Before it listens, `ls` would start a serve of its own, without the stand-ins.
+        let socket = self.dir.path().join("state/rexboard/serve.sock");
+        eventually("serve to listen", || UnixStream::connect(&socket).is_ok());
     }
 
     fn file(&self, key: &str) -> PathBuf {
