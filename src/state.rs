@@ -49,7 +49,7 @@ impl Paths {
     }
 
     pub fn create(&self) -> Result<()> {
-        create_dir(&self.dir)
+        create_private_dir(&self.dir)
             .map_err(|err| Error::serve(format!("could not create {}: {err}", self.dir.display())))
     }
 
@@ -118,8 +118,7 @@ impl Paths {
     }
 }
 
-/// Creates the state folder, or a folder in it, for this user only.
-pub(crate) fn create_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
