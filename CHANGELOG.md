@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.38.0](https://github.com/vanducng/rexboard/compare/v0.37.2...v0.38.0) (2026-12-25)
+
+
+### Features
+
+* **board:** come back by itself after serve dies ([#201](https://github.com/vanducng/rexboard/issues/201)) ([d9ea002](https://github.com/vanducng/rexboard/commit/d9ea00245248fe07c469d79f10ac7a2195a21dd8))
+
+
+### Bug Fixes
+
+* **board:** show a new result as unseen when it arrives out of sight ([#198](https://github.com/vanducng/rexboard/issues/198)) ([bb6be92](https://github.com/vanducng/rexboard/commit/bb6be92d3e9f8bb9a75a3477fe6b8705df6ea6b6))
+* **hook:** report from Linux panes whose hooks have no terminal ([#199](https://github.com/vanducng/rexboard/issues/199)) ([b424e38](https://github.com/vanducng/rexboard/commit/b424e38a3bb2870f6eb1b8e733256f5ff7376adb))
+* **serve:** show each pane once when one server has several names ([#200](https://github.com/vanducng/rexboard/issues/200)) ([6772c81](https://github.com/vanducng/rexboard/commit/6772c81ba47049cec60ae0585c512ad04b9a7942))
+* **state:** create the state folder and its files with the documented modes ([#197](https://github.com/vanducng/rexboard/issues/197)) ([890b570](https://github.com/vanducng/rexboard/commit/890b570d2ebb27f2a1d52c831e4c7508c61f5adf))
+
+
+### Performance Improvements
+
+* **hook:** start tmux once for the pane's terminal and options ([#203](https://github.com/vanducng/rexboard/issues/203)) ([d1de90e](https://github.com/vanducng/rexboard/commit/d1de90e3b915e41dc9f928f97f5ad0a19d61770f))
+* **serve:** stop rebuilding every row for each spinner frame ([#204](https://github.com/vanducng/rexboard/issues/204)) ([9e959ab](https://github.com/vanducng/rexboard/commit/9e959ab1afa04daa97ebff2c9a7c7c567b94c706))
+
 ## [0.37.2](https://github.com/vanducng/rexboard/compare/v0.37.1...v0.37.2) (2026-12-25)
 
 
