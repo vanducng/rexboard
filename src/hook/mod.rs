@@ -332,9 +332,10 @@ pub(super) fn tmux(args: &[&str]) -> Option<String> {
     output(&TMUX, args)
 }
 
-/// tmux ends a sequence at the first failed command: the tty is asked first and kept regardless.
+/// The tty is asked first, so it survives an option that fails while running.
 fn set_options(pane: &str, options: &[(&str, Option<&str>)]) -> Option<String> {
-    let mut args = vec!["display-message", "-p", "-t", pane, "#{pane_tty}"];
+    let ask = ["display-message", "-p", "-t", pane, "#{pane_tty}"];
+    let mut args = ask.to_vec();
     for &(name, value) in options {
         match value {
             Some(value) => args.extend([";", "set-option", "-p", "-t", pane, name, value]),
@@ -343,7 +344,11 @@ fn set_options(pane: &str, options: &[(&str, Option<&str>)]) -> Option<String> {
     }
     let (done, out) = run_first(&TMUX, &args)?;
     let tty = out.lines().next().unwrap_or_default();
-    (done || !tty.is_empty()).then(|| tty.to_owned())
+    if done || !tty.is_empty() {
+        return Some(tty.to_owned());
+    }
+    // tmux refused the whole call: before 3.0 there is no `set-option -p`, or it is too long.
+    tmux(&ask)
 }
 
 /// The first of `exes` that starts, its output without the final newline if it succeeds within

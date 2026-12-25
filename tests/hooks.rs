@@ -104,6 +104,7 @@ fn prepare_fake_tmux(
         "#!/bin/sh\n\
          [ -z \"${FAKE_TMUX_STARTS-}\" ] || echo start >> \"$FAKE_TMUX_STARTS\"\n\
          [ -z \"${FAKE_TMUX_SLEEP-}\" ] || sleep \"$FAKE_TMUX_SLEEP\"\n\
+         [ -z \"${FAKE_TMUX_OLD-}\" ] || case \" $* \" in *' set-option -p '*) exit 1 ;; esac\n\
          line=\n\
          run() {\n\
          case \"$line\" in\n\
@@ -1532,11 +1533,15 @@ fn an_option_tmux_will_not_set_does_not_lose_the_status() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         fake_tmux(home);
-        run_in_tmux(
+        let starts = run_in_tmux(
             home,
             &["hook", "codex", "Stop"],
             &codex_stop("done"),
             &[("FAKE_TMUX_FAIL", failing)],
+        );
+        assert_eq!(
+            starts, 2,
+            "{failing}: the tty came with the call that failed"
         );
         let written = std::fs::read_to_string(home.join("tty")).unwrap();
         assert!(
@@ -1551,6 +1556,49 @@ fn an_option_tmux_will_not_set_does_not_lose_the_status() {
             "{failing}: no other option takes the status one with it: {calls}"
         );
     }
+}
+
+#[test]
+fn a_tmux_that_refuses_the_whole_call_still_gets_the_status() {
+    for (args, stdin, record) in [
+        (
+            &["hook", "claude", "Stop"][..],
+            "{}".to_owned(),
+            "app=claude-code:state=done",
+        ),
+        (
+            &["usage", "claude"],
+            status_line(7),
+            "id=usage:app=claude-code",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fake_tmux(home);
+        // Before 3.0, tmux has no `set-option -p` and runs none of a sequence that names it.
+        let starts = run_in_tmux(home, args, &stdin, &[("FAKE_TMUX_OLD", "1")]);
+        let written = std::fs::read_to_string(home.join("tty")).unwrap();
+        assert!(written.contains(record), "{args:?}: {written:?}");
+        assert_eq!(starts, 2, "{args:?}: the refused call, then the tty alone");
+    }
+}
+
+#[test]
+fn a_tmux_that_does_not_answer_is_not_asked_again() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fake_tmux(home);
+    let began = std::time::Instant::now();
+    let starts = run_in_tmux(
+        home,
+        &["hook", "claude", "Stop"],
+        "{}",
+        &[("FAKE_TMUX_SLEEP", "6")],
+    );
+    assert_eq!(starts, 1);
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(std::fs::read_to_string(home.join("tty")).unwrap(), "");
 }
 
 #[test]
