@@ -1,0 +1,39 @@
+#!/bin/sh
+# Fake rex with any host list; $FAKE_HOSTS is the directory of the files read below.
+d=$FAKE_HOSTS
+host=local
+if [ "${1:-}" = "-S" ]; then
+  host=$2
+  shift 2
+fi
+case " $* " in
+  *" do - --all "*)
+    cat >/dev/null
+    [ -e "$d/$host.down" ] && exit 1
+    [ -e "$d/$host.delay" ] && sleep "$(cat "$d/$host.delay")"
+    cat "$d/$host.ndjson"
+    n=0
+    while [ ! -e "$d/$host.down" ] && [ "$n" -lt 600 ]; do
+      sleep 0.1
+      n=$((n + 1))
+    done
+    exit 1
+    ;;
+  *" do - "*)
+    cat >/dev/null
+    cat "$d/snapshot.json"
+    ;;
+  " hosts --json ")
+    sep=
+    printf '{"hosts":['
+    while read -r name; do
+      printf '%s{"host":{"label":"%s"}}' "$sep" "$name"
+      sep=,
+    done <"$d/hosts"
+    printf ']}\n'
+    ;;
+  *)
+    echo "fake-rex-hosts: unsupported: $*" >&2
+    exit 64
+    ;;
+esac

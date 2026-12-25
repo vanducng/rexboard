@@ -88,6 +88,10 @@ impl Favorites {
         }
     }
 
+    pub fn contains(&self, id: &Id) -> bool {
+        self.0.contains(id)
+    }
+
     /// Adds `favorite` last among the sources of the rows these name, and marks them. Every pane
     /// with the same labels in a tab matches. Entries no row matches stay dormant.
     pub fn apply(&self, rows: &mut [Row]) {

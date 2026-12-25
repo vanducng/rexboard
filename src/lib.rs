@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use crate::board::Board;
 use crate::cli::{Command, LsArgs, WatchArgs};
-use crate::collector::{Collector, HostEvent};
+use crate::collector::{Collector, HostEvent, Servers, Step};
 use crate::error::Result;
 use crate::event::Event;
 use crate::pane::Snapshot;
@@ -129,6 +129,7 @@ fn ls(args: &LsArgs, json: bool) -> Result<()> {
         &json!({ "host": args.host, "exclude": config.hosts.exclude }),
     )?;
     let rex_version = value["rex_version"].as_str().map(str::to_owned);
+    let local_listed = value["local_listed"] == true;
     let version = rex_version
         .clone()
         .unwrap_or_else(|| "version unknown".into());
@@ -159,9 +160,20 @@ fn ls(args: &LsArgs, json: bool) -> Result<()> {
             host.error.as_deref().unwrap_or_default()
         );
     }
+    if local_listed {
+        eprintln!("warning: {}", collector::LOCAL_NAMED);
+    }
+    let mut servers = Servers::default();
+    for host in &up {
+        servers.reached(&host.host, host.server.as_deref());
+    }
     let mut board = Board::default();
     let now = chrono::Utc::now();
     for host in up {
+        if let Some(first) = servers.shown_as(&host.host) {
+            eprintln!("warning: {}", shown_under(&host.host, first));
+            continue;
+        }
         let snapshot = Event::Snapshot {
             sessions: host.sessions,
             rex_version: rex_version.clone(),
@@ -241,14 +253,15 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         .duration
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let (tx, rx) = mpsc::channel();
-    let collectors: BTreeMap<String, Collector> = hosts
+    let mut collectors: BTreeMap<String, Collector> = hosts
         .iter()
         .map(|host| {
             let id = host.as_deref().unwrap_or("local").to_owned();
             (id, Collector::spawn(host.clone(), tx.clone()))
         })
         .collect();
-    drop(tx);
+    let mut servers = Servers::default();
+    let mut told = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut out = std::io::stdout().lock();
     let mut board = Board::default();
@@ -269,6 +282,28 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if failed.contains(&host) {
+            continue;
+        }
+        let step = if args.raw {
+            Step::default()
+        } else {
+            servers.take(&host, &event)
+        };
+        for name in &step.forget {
+            if !board.forget(name).is_empty() {
+                due.get_or_insert_with(|| Instant::now() + DEBOUNCE);
+            }
+        }
+        for (name, first) in &step.hid {
+            let said = shown_under(name, first);
+            if told.insert(said.clone()) {
+                eprintln!("warning: {said}");
+            }
+        }
+        for name in &step.restart {
+            collectors.insert(name.clone(), Collector::of(name, tx.clone()));
+        }
+        if step.skip {
             continue;
         }
         if let HostEvent::Failed(err) = event {
@@ -305,6 +340,10 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         let _ = print_rows(&mut out, &board, &marks);
     }
     Ok(())
+}
+
+fn shown_under(name: &str, first: &str) -> String {
+    format!("{name} is the same Rex server as {first}; its panes show under {first}")
 }
 
 /// Local and every remote host, or only the one `--host` names.

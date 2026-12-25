@@ -159,7 +159,7 @@ A missing value is `null`. `ids` is `[]` when empty.
 
 | `type` | Other fields | When |
 | --- | --- | --- |
-| `snapshot` | `sessions`, `rex_version` | First line from each observer, and again after every restart. `sessions` is the full session, window and block tree in Rex's shape |
+| `snapshot` | `sessions`, `rex_version`, `server` | First line from each observer, and again after every restart. `sessions` is the full session, window and block tree in Rex's shape. `server` is the `instance_id` of Rex's `server.status`, left out by a server that gives none |
 | `status` | `session_id`, `block_id`, `record_id`, `record` | A pane reported a status. `record` is Rex's record (`state`, `kind`, `msg`, `app`, `effective_app`, `owner`, `updated_at`). `record_id` is `""` or `null` for the pane's main record, else the sub-record's id, such as a Claude subagent |
 | `status_removed` | `session_id`, `block_id`, `ids`, `reason` | Status records were cleared |
 | `title` | `session_id`, `block_id`, `title` | The terminal title changed |
@@ -496,11 +496,19 @@ The views `ls --view` and the board's `v` take, in the board's order: the built-
 rexboard hosts
 ```
 
-The hosts serve watches, as the board's top bar sees them: this host as `local` and every `rex hosts` entry, each with its state (`starting`, `up`, `down` or `stopped`), how many agent rows it has, and why it is down or stopped, until it is up again. `down` retries by itself; `stopped` does not (see [Down and restart](#down-and-restart)). With `--json`:
+The hosts serve watches, as the board's top bar sees them: this host as `local` and every `rex hosts` entry, each with its state (`starting`, `up`, `down` or `stopped`), how many agent rows it has, and why it is down or stopped, until it is up again, or which name shows its panes. `down` retries by itself; `stopped` does not (see [Down and restart](#down-and-restart)). With `--json`:
 
 ```json
 [{"error":null,"host":"local","rows":4,"state":"up"},{"error":"observer exited (exit status: 1): observer.lua:12: attempt to index a nil value","host":"mini","rows":0,"state":"down"}]
 ```
+
+### One server, several names
+
+Rex can reach one server under several names, such as this machine saved as a host in its own list. Its panes show once, under `local` if that is one of the names, else under the first name in A-Z order. Each other name stays `up` with 0 rows and the `error` `same Rex server as NAME`, and `serve.log` says so once. When the shown name goes down or leaves `rex hosts`, the panes show under the next one. `ls --direct` and `watch --direct` do the same and warn on stderr; `watch --raw` prints every name's own lines.
+
+Names are matched by the server's `instance_id`, so a server that gives none is never merged. A favorite, a letter and `jump -` saved under another name of a server still find its pane. A kept group or a `[[mark]]` rule that names a hidden host matches nothing: use the shown name.
+
+A host that `rex hosts` calls `local` is not asked, since `local` means this machine; `serve.log` says so.
 
 ## `rexboard jump`, `next` and `pick`
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
@@ -26,6 +27,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub type HostId = String;
 
+pub const LOCAL_NAMED: &str =
+    "a host in `rex hosts` is named local, which means this machine here, so it is not asked";
+
 #[derive(Debug)]
 pub enum HostEvent {
     /// A parsed line and the object it came from.
@@ -49,6 +53,11 @@ impl Collector {
         let (stop2, pgid2) = (stop.clone(), pgid.clone());
         thread::spawn(move || supervise(host, &tx, &stop2, &pgid2));
         Self { stop, pgid }
+    }
+
+    /// The observer for the host called `name`; `local` is this machine.
+    pub fn of(name: &str, tx: Sender<(HostId, HostEvent)>) -> Self {
+        Self::spawn((name != "local").then(|| name.to_owned()), tx)
     }
 
     /// The running observer's pid, which is also its process group; 0 between runs.
@@ -245,6 +254,131 @@ fn stop_child(child: &mut Child, pgid: &AtomicI32) -> Option<std::process::ExitS
     status
 }
 
+/// A server with several names shows under `local`, else the first; one with no id never merges.
+#[derive(Debug, Default)]
+pub struct Servers {
+    seen: BTreeMap<HostId, Seen>,
+    shown_under: BTreeMap<HostId, HostId>,
+}
+
+#[derive(Debug)]
+struct Seen {
+    server: String,
+    connected: bool,
+}
+
+/// What one host event changes besides the board applying it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Step {
+    /// The event is from a name shown under another, so the board does not take it.
+    pub skip: bool,
+    pub forget: Vec<HostId>,
+    /// Names whose panes show under another from now, with that name.
+    pub hid: Vec<(HostId, HostId)>,
+    /// Hidden names to observe again, as their panes no longer show under another.
+    pub restart: Vec<HostId>,
+}
+
+fn rank(host: &str) -> (bool, &str) {
+    (host != "local", host)
+}
+
+impl Servers {
+    pub fn take(&mut self, host: &str, event: &HostEvent) -> Step {
+        let mut step = Step::default();
+        match event {
+            HostEvent::Event(Event::Snapshot { .. }, line) => {
+                self.reached(host, line["server"].as_str());
+                if let Some(first) = self.shown_as(host).map(str::to_owned) {
+                    step.skip = true;
+                    step.forget.push(host.to_owned());
+                    self.shown_under.insert(host.to_owned(), first.clone());
+                    step.hid.push((host.to_owned(), first));
+                } else {
+                    self.shown_under.remove(host);
+                    for (other, connected) in self.others(host) {
+                        step.forget.push(other.clone());
+                        if connected {
+                            self.shown_under.insert(other.clone(), host.to_owned());
+                            step.hid.push((other, host.to_owned()));
+                        }
+                    }
+                }
+            }
+            HostEvent::Down { .. } | HostEvent::Failed(_) => self.lost(host),
+            HostEvent::Event(..) => step.skip = self.shown_under.contains_key(host),
+        }
+        step.restart = self.release();
+        step
+    }
+
+    /// Drops a name that left `rex hosts`; returns the hidden names to observe again.
+    pub fn remove(&mut self, host: &str) -> Vec<HostId> {
+        self.seen.remove(host);
+        self.shown_under.remove(host);
+        self.release()
+    }
+
+    pub fn reached(&mut self, host: &str, server: Option<&str>) {
+        match server.filter(|server| !server.is_empty()) {
+            Some(server) => {
+                let seen = Seen {
+                    server: server.to_owned(),
+                    connected: true,
+                };
+                self.seen.insert(host.to_owned(), seen);
+            }
+            None => {
+                self.seen.remove(host);
+            }
+        }
+    }
+
+    /// The connected name `host`'s panes show under instead of its own.
+    pub fn shown_as(&self, host: &str) -> Option<&str> {
+        let server = &self.seen.get(host)?.server;
+        self.seen
+            .iter()
+            .filter(|(name, seen)| {
+                seen.connected && &seen.server == server && rank(name) < rank(host)
+            })
+            .map(|(name, _)| name.as_str())
+            .min_by_key(|name| rank(name))
+    }
+
+    /// The other names last seen on `host`'s server, and whether each is connected.
+    pub fn others(&self, host: &str) -> Vec<(HostId, bool)> {
+        let Some(at) = self.seen.get(host) else {
+            return Vec::new();
+        };
+        self.seen
+            .iter()
+            .filter(|(name, seen)| *name != host && seen.server == at.server)
+            .map(|(name, seen)| (name.clone(), seen.connected))
+            .collect()
+    }
+
+    fn lost(&mut self, host: &str) {
+        self.shown_under.remove(host);
+        if let Some(seen) = self.seen.get_mut(host) {
+            seen.connected = false;
+        }
+    }
+
+    fn release(&mut self) -> Vec<HostId> {
+        let released: Vec<_> = self
+            .shown_under
+            .keys()
+            .filter(|name| self.shown_as(name).is_none())
+            .cloned()
+            .collect();
+        for name in &released {
+            self.lost(name);
+        }
+        released
+    }
+}
+
 /// Remote host labels from `rex hosts --json`, less `hosts.exclude` in config.toml.
 pub fn hosts() -> Result<Vec<String>> {
     hosts_without(&crate::config::load()?.hosts.exclude)
@@ -282,9 +416,90 @@ pub fn hosts_without(exclude: &[String]) -> Result<Vec<String>> {
                 "rex hosts entry has no host.label: {entry}"
             )));
         };
-        if !exclude.iter().any(|skip| skip == label) {
-            labels.push(label.to_owned());
+        if exclude.iter().any(|skip| skip == label) {
+            continue;
         }
+        if label == "local" {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("warning: {LOCAL_NAMED}");
+            }
+            continue;
+        }
+        labels.push(label.to_owned());
     }
     Ok(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn snapshot(server: &str) -> HostEvent {
+        let event = Event::Snapshot {
+            sessions: json!([]),
+            rex_version: None,
+        };
+        HostEvent::Event(event, json!({ "server": server }))
+    }
+
+    fn down() -> HostEvent {
+        HostEvent::Down {
+            reason: "gone".into(),
+            retry_in: Duration::from_secs(1),
+        }
+    }
+
+    fn follow(servers: &mut Servers, shown: &mut BTreeSet<String>, name: &str, event: HostEvent) {
+        let step = servers.take(name, &event);
+        for gone in &step.forget {
+            shown.remove(gone);
+        }
+        if !step.skip && matches!(event, HostEvent::Event(..)) {
+            shown.insert(name.to_owned());
+        }
+        assert!(!shown.is_empty(), "the panes are on no name after {name}");
+    }
+
+    #[test]
+    fn a_restarted_server_is_never_unshown_whichever_name_sees_it_first() {
+        for (sooner, later) in [("mini", "studio"), ("studio", "mini")] {
+            for (noticed, silent) in [(true, false), (true, true), (false, true)] {
+                let mut servers = Servers::default();
+                let mut shown = BTreeSet::new();
+                let at = &mut |name: &str, event| follow(&mut servers, &mut shown, name, event);
+                at("mini", snapshot("one"));
+                at("studio", snapshot("one"));
+                if noticed {
+                    at(sooner, down());
+                }
+                if !silent {
+                    at(later, down());
+                }
+                at(sooner, snapshot("two"));
+                at(later, down());
+                at(later, snapshot("two"));
+                at(sooner, down());
+                at(sooner, snapshot("two"));
+
+                assert_eq!(shown, BTreeSet::from(["mini".to_owned()]), "{sooner} first");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_name_is_observed_again_once_its_panes_show_nowhere() {
+        let mut servers = Servers::default();
+        servers.take("local", &snapshot("one"));
+        let step = servers.take("mini", &snapshot("one"));
+        assert!(step.skip);
+        assert_eq!(step.hid, [("mini".to_owned(), "local".to_owned())]);
+
+        assert_eq!(servers.take("local", &down()).restart, ["mini"]);
+        assert_eq!(servers.take("local", &down()).restart, Vec::<String>::new());
+    }
 }

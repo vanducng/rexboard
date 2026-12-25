@@ -65,7 +65,7 @@ Each `[[mark]]` table is one rule, and a row is marked when any rule matches it.
 | `session` | the session label |
 | `window` | the window (tab) label |
 | `block` | the block (pane) label |
-| `host` | `local`, or the label from `rex hosts` |
+| `host` | `local`, or the label from `rex hosts`; for a server with several names, the [shown one](cli.md#one-server-several-names) |
 | `field."<id>"` | an extension field, by its id as `ext` in [`ls --json`](cli.md#json-fields) names it (`<extension>.<field>`). The id has a dot, so it is quoted; `"field.<id>" = ...` is the same key. A row without that field does not match |
 
 A value is an exact label, or a glob: `*` stands for any run of characters, none too, and `?` for any one character. The whole label must match, and case counts. A rule that has no keys, a key not listed here, or a value that is not text is skipped, and named once in `serve.log` (`ls --direct` prints it on stderr); the other rules still apply. A `mark` that is not an array of tables is skipped the same way. The file still loads, so a bad rule never takes a mark away from a good one.
