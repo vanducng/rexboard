@@ -372,15 +372,19 @@ fn roll_with(
     max: u64,
     open: impl FnOnce(&Path) -> std::io::Result<File>,
 ) -> std::io::Result<Option<File>> {
-    let Ok(current) = File::open(path) else {
+    let over = || fs::metadata(path).ok().filter(|m| m.len() > max);
+    let (Some(_), Ok(current)) = (over(), File::open(path)) else {
         return Ok(None);
     };
-    // One roll at a time: a second would put the new, empty file over the older one.
-    if unsafe { libc::flock(current.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    if unsafe { libc::flock(current.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.kind() {
+            std::io::ErrorKind::WouldBlock => Ok(None),
+            _ => Err(err),
+        };
     }
     let held = current.metadata()?;
-    if !fs::metadata(path).is_ok_and(|m| m.ino() == held.ino() && m.len() > max) {
+    if over().is_none_or(|m| m.ino() != held.ino()) {
         return Ok(None);
     }
     let older = older(path);

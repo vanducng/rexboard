@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+const PAST_ONE_LOG_CHECK: Duration = Duration::from_millis(1500);
 const LOG_MAX: usize = 1024 * 1024;
 const HISTORY_MAX: usize = 5 * 1024 * 1024;
 
@@ -117,6 +118,47 @@ fn wait_for(what: &str, check: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "no {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn answers(place: &Place) -> bool {
+    let mut ls = place
+        .command(&["ls"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while ls.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            ls.kill().unwrap();
+            ls.wait().unwrap();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn a_lock_another_program_holds_on_the_log_does_not_freeze_serve() {
+    use std::os::fd::AsRawFd;
+    let place = Place::new();
+    place.ok(&["serve"]);
+    let held = std::fs::File::open(place.file("serve.log")).unwrap();
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH) }, 0);
+    for size in ["small", "over its limit"] {
+        std::thread::sleep(PAST_ONE_LOG_CHECK);
+        assert!(answers(&place), "ls with a locked log that is {size}");
+        place.append_filler("serve.log", LOG_MAX);
+    }
+    assert!(
+        !place.file("serve.log.1").exists(),
+        "not rolled while locked"
+    );
+    drop(held);
+    wait_for("the roll once the lock is gone", || {
+        place.file("serve.log.1").exists()
+    });
 }
 
 fn mode(path: PathBuf) -> u32 {

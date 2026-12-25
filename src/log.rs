@@ -88,8 +88,9 @@ fn repoint_or_roll(log: &Path, max: u64, fd: RawFd) -> std::io::Result<()> {
     move_to(&new, fd)
 }
 
-/// dup2 swaps in one step, so a line written meanwhile lands in the old file or the new one.
+/// macOS refuses a write that meets dup2, so serve's writes wait on the stderr lock meanwhile.
 fn move_to(file: &File, fd: RawFd) -> std::io::Result<()> {
+    let _held = std::io::stderr().lock();
     if unsafe { libc::dup2(file.as_raw_fd(), fd) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -127,6 +128,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let mut stderr = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
             for n in 0..20_000 {
+                let _held = std::io::stderr().lock();
                 stderr.write_all(format!("line {n}\n").as_bytes()).unwrap();
                 count.store(n + 1, Ordering::SeqCst);
             }
