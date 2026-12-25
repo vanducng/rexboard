@@ -565,12 +565,22 @@ pub fn ls(args: &LsArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Prints the agent rows on every change, until --for, a signal, or serve stopping.
 /// Calls `each` with every rows line serve sends, and with None at least every 200ms, until
 /// serve closes or `each` returns false.
-pub fn subscribe(mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
-    let paths = Paths::find()?;
-    let mut stream = connect_or_start(&paths)?;
+pub fn subscribe(each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
+    follow(connect_or_start(&Paths::find()?)?, each)
+}
+
+/// `subscribe` to a serve that is already running; false when none answers. It never starts,
+/// replaces or signals one, so a timer may call it.
+pub fn join(each: impl FnMut(Option<Rows>) -> bool) -> Result<bool> {
+    let Some(stream) = connect(&Paths::find()?)? else {
+        return Ok(false);
+    };
+    follow(stream, each).map(|()| true)
+}
+
+fn follow(mut stream: UnixStream, mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
     send(&mut stream, &json!({ "cmd": "subscribe" }))?;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut reader = BufReader::new(stream);
@@ -588,6 +598,37 @@ pub fn subscribe(mut each: impl FnMut(Option<Rows>) -> bool) -> Result<()> {
     }
 }
 
+/// Starts serve if the last one died without stopping; false when it did not. A serve that stops
+/// removes its socket before it lets the lock go, so the lock is read first: the other way round,
+/// a stop in between would read as a crash.
+pub fn restart_crashed() -> Result<bool> {
+    let paths = Paths::find()?;
+    if Lock::held(&paths.lock()) || !left_socket(&paths) {
+        return Ok(false);
+    }
+    start(&paths)?;
+    notice(
+        &paths,
+        "serve died without stopping; a board started it again",
+    );
+    Ok(true)
+}
+
+fn left_socket(paths: &Paths) -> bool {
+    paths.socket.symlink_metadata().is_ok()
+}
+
+/// Removes what a crashed serve left, so that no board takes a serve the user stopped for a
+/// crashed one. Under the lock, since a serve that holds it owns the socket.
+fn forget_crash(paths: &Paths) {
+    if left_socket(paths)
+        && let Ok(Some(_lock)) = Lock::take(&paths.lock())
+    {
+        let _ = std::fs::remove_file(&paths.socket);
+    }
+}
+
+/// Prints the agent rows on every change, until --for, a signal, or serve stopping.
 pub fn watch(args: &WatchArgs) -> Result<()> {
     let paths = Paths::find()?;
     let mut stream = connect_or_start(&paths)?;
@@ -722,8 +763,14 @@ pub fn stop_serve(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stops the serve on `paths`; false when none was running.
+/// Stops the serve on `paths`, and lets no open board start it again; false when none was running.
 pub(crate) fn stop(paths: &Paths) -> Result<bool> {
+    let stopped = stop_running(paths)?;
+    forget_crash(paths);
+    Ok(stopped)
+}
+
+fn stop_running(paths: &Paths) -> Result<bool> {
     let pid = match connect(paths)? {
         Some(mut stream) => {
             let pid = recorded_pid(paths);
@@ -828,6 +875,56 @@ fn proc_name(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state dir with a lock and the socket file of a serve that is gone.
+    fn after_a_crash(dir: &std::path::Path) -> Paths {
+        let paths = Paths {
+            socket: dir.join("serve.sock"),
+            dir: dir.to_owned(),
+        };
+        std::fs::write(paths.lock(), r#"{"pid":999999,"rex":"rex","children":[]}"#).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&paths.socket).unwrap());
+        paths
+    }
+
+    #[test]
+    fn forgetting_a_crash_removes_the_socket_and_leaves_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let record = std::fs::read_to_string(paths.lock()).unwrap();
+        forget_crash(&paths);
+        assert!(!left_socket(&paths));
+        assert_eq!(std::fs::read_to_string(paths.lock()).unwrap(), record);
+        assert!(!Lock::held(&paths.lock()), "the lock is let go");
+    }
+
+    #[test]
+    fn forgetting_a_crash_leaves_a_serve_that_has_just_started_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let _serve = Lock::take(&paths.lock()).unwrap().expect("free");
+        forget_crash(&paths);
+        assert!(left_socket(&paths));
+    }
+
+    #[test]
+    fn a_serve_gets_the_lock_while_stops_forget_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = after_a_crash(dir.path());
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let _ = std::fs::write(&paths.socket, "");
+                    forget_crash(&paths);
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let taken = (0..100).all(|_| Lock::take(&paths.lock()).unwrap().is_some());
+            done.store(true, Ordering::SeqCst);
+            assert!(taken);
+        });
+    }
 
     fn paths(dir: &std::path::Path) -> Paths {
         Paths {
