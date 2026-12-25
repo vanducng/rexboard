@@ -442,6 +442,7 @@ impl Board {
                 let pane = self.derive(host, &self.rows[key].src);
                 let entry = self.rows.get_mut(key).expect("listed row");
                 entry.report = Report::of(&pane);
+                entry.seen = !is_result(&pane.state);
                 entry.pane = pane;
             }
         }
@@ -1121,6 +1122,61 @@ mod tests {
             assert_eq!(row.pane.msg.as_deref(), Some("Docs pass"), "{path}");
             assert!(!row.seen, "{path}");
         }
+    }
+
+    /// The last `done` said nothing, so the next turn's message must not count as its own: that
+    /// would match the next `done` and hide it.
+    #[test]
+    fn a_result_without_a_message_never_takes_the_next_ones() {
+        let first = report("done", None, FIRST);
+        let next_turn = turn("Docs pass", SECOND);
+        let between = json!([first, next_turn]);
+        let done = status(report("done", None, "2026-01-01T00:05:00.040Z"));
+
+        let mut live = handled(json!([first]));
+        live.apply("mini", &status(next_turn), at(500)).unwrap();
+        let mut snapped = handled(json!([first]));
+        snapped
+            .apply("mini", &seat(between.clone()), at(500))
+            .unwrap();
+        let restarted = restarted(&handled(json!([first])), between);
+        for (path, mut board) in [
+            ("live", live),
+            ("snapshot between", snapped),
+            ("restart between", restarted),
+        ] {
+            assert!(row(&board, SEAT).seen, "{path}: no new done yet");
+            board.apply("mini", &done, at(501)).unwrap();
+            let row = row(&board, SEAT);
+            assert_eq!(row.pane.msg.as_deref(), Some("Docs pass"), "{path}");
+            assert!(!row.seen, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_unhandled_result_stays_unseen_when_a_snapshot_leaves_it_to_an_extension() {
+        use crate::extension::contract::Item;
+        let mut board = Board::default();
+        let native = json!([report("done", Some("Tests pass"), FIRST)]);
+        board.apply("mini", &seat(native), at(0)).unwrap();
+        let status = json!({ "state": "done", "kind": null, "msg": "Finished" });
+        let answer = BTreeMap::from([(
+            format!("mini/{SEAT}"),
+            Item {
+                status: Some(serde_json::from_value(status).unwrap()),
+                ..Item::default()
+            },
+        )]);
+        board.extension("fake", &answer, true, at(1));
+        assert!(!row(&board, SEAT).seen);
+        board.apply("mini", &seat(json!([])), at(2)).unwrap();
+        let row = row(&board, SEAT);
+        assert_eq!(
+            (row.pane.source.as_str(), row.pane.state.as_str()),
+            ("fake", "done")
+        );
+        assert!(!row.seen);
+        assert_eq!(row.group, Group::NeedsYou);
     }
 
     #[test]

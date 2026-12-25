@@ -233,7 +233,21 @@ serve keeps `since`, `seen` and the turn fields in `state.json`, and puts them b
 
 #### What counts as a new result
 
-A pane can finish, block or fail again while serve is stopped or its host is away, or with no `working` report in between. So for `done`, `blocked` and `error`, serve also remembers when Rex received the report and a hash of its `msg`, never the text. The result is new, unseen and with its own `since`, when both differ. One that matches is the same report: a hook replay has a new time and the same message, and a final message that lands after its `done` leaves the time as it was. Without a message, or with only the `Done` a hook sends when it has none, the time alone decides. A new result with exactly the same text as the last one counts as the same.
+A pane can finish, block or fail again while serve is stopped or its host is away, or with no `working` report in between. A new result is unseen, even if you marked the last one seen, and has its own `since`.
+
+To tell a new result from the last one, serve compares when Rex received the report and the report's `msg`. It keeps a hash of the message, never the text.
+
+- **Both changed:** the result is new.
+- **Either is the same:** it is the same result, and stays seen if you marked it. A hook replay has a new time and the same message. A final message that lands after its `done` leaves the time as it was.
+- **No message, or only the `Done` a hook sends when it has none:** only the time counts.
+
+Limits:
+
+- A new result with exactly the same message as the last one counts as the same, so it stays seen.
+- In tmux, Claude can report one permission prompt twice, first as `Allow Bash?` and then in its own words. The second counts as new, so a `blocked` row you marked seen in between turns unseen again. It stays in NEEDS YOU either way.
+- A status that comes from an [extension](extensions.md) has no time. Two results in a row from it count as the same, so the second stays seen. After a restart, its `done`, `blocked` or `error` returns as unseen.
+
+Upgrading brings back no handled result: a `state.json` from an older version has nothing to compare, so a result that arrived during the upgrade stays seen.
 
 ### Upgrades take effect by themselves
 
