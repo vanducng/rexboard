@@ -338,7 +338,7 @@ fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
 
 const TMUX: [&str; 3] = ["tmux", "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"];
 
-pub(super) fn tmux(args: &[&str]) -> Option<String> {
+pub(crate) fn tmux(args: &[&str]) -> Option<String> {
     output(&TMUX, args)
 }
 
@@ -363,7 +363,7 @@ fn set_options(pane: &str, options: &[(&str, Option<&str>)]) -> Option<String> {
 
 /// The first of `exes` that starts, its output without the final newline if it succeeds within
 /// two seconds, as a hook must not hang its agent.
-fn output(exes: &[&str], args: &[&str]) -> Option<String> {
+pub(crate) fn output(exes: &[&str], args: &[&str]) -> Option<String> {
     run_first(exes, args).and_then(|(done, out)| done.then_some(out))
 }
 

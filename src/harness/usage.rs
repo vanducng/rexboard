@@ -3,7 +3,7 @@
 //! hook, a pi extension) hands it to `rexboard usage`, which keeps it in a small file per pane;
 //! serve reads those files and never a transcript.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -402,7 +402,11 @@ pub fn any_tmux(state: &Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("tmux-"))
+        .any(|entry| is_tmux_file(&entry.file_name()))
+}
+
+fn is_tmux_file(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"tmux-")
 }
 
 /// A key as a file name: only letters, digits, `.`, `_` and `-`.
@@ -467,14 +471,13 @@ pub struct Files {
 
 impl Files {
     /// Every file's usage, by its key, at any age: the last turn's figures stay true while a
-    /// pane is idle. With `live`, the keys of the panes on the board, a file no live pane names
-    /// is removed once it is ORPHAN_AFTER old, and a stray temp file too; without it (before
-    /// the first snapshot) nothing is removed. A file that cannot be read is skipped until it
-    /// changes.
+    /// pane is idle. With `live`, a file whose pane is gone is removed once it is ORPHAN_AFTER
+    /// old, and a stray temp file too; without it (before the first snapshot) nothing is removed.
+    /// A file that holds no usage is skipped until it changes.
     pub fn read(
         &mut self,
         state: &Path,
-        live: Option<&BTreeSet<String>>,
+        live: Option<&Live>,
         now: DateTime<Utc>,
     ) -> BTreeMap<String, Usage> {
         let mut seen = HashMap::new();
@@ -500,12 +503,18 @@ impl Files {
             }
             let held = match self.seen.remove(&path) {
                 Some((at, held)) if at == modified => held,
-                _ if json => read_one(&path),
+                _ if json => match std::fs::read(&path) {
+                    Ok(bytes) => parse_one(&bytes),
+                    Err(_) => continue,
+                },
                 _ => None,
             };
             let orphan = live.is_some_and(|live| {
-                held.as_ref().is_none_or(|(key, _)| !live.contains(key))
-                    && now.signed_duration_since(DateTime::<Utc>::from(modified)) > ORPHAN_AFTER
+                let gone = match &held {
+                    Some((key, _)) => live.is_gone(key),
+                    None => live.tmux.is_some() || !is_tmux_file(&entry.file_name()),
+                };
+                gone && now.signed_duration_since(DateTime::<Utc>::from(modified)) > ORPHAN_AFTER
             });
             if orphan {
                 let _ = std::fs::remove_file(&path);
@@ -521,149 +530,251 @@ impl Files {
     }
 }
 
-fn read_one(path: &Path) -> Kept {
-    let sidecar: Sidecar = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+fn parse_one(bytes: &[u8]) -> Kept {
+    let sidecar: Sidecar = serde_json::from_slice(bytes).ok()?;
     Some((sidecar.key, sidecar.usage))
 }
 
-/// What the tmux servers behind some clients say: each client's pid with the
-/// `tmux:<socket>:<server>:<pane>` key of the pane it shows, what a bridged row is joined to its
-/// usage by; and the key of every pane on those servers, shown or not, which are all live.
+/// The panes on serve's own host, for telling which files may go.
 #[derive(Debug, Default)]
-pub struct Tmux {
-    pub shown: BTreeMap<u32, String>,
-    pub panes: BTreeSet<String>,
+pub struct Live {
+    pub blocks: BTreeSet<String>,
+    /// None when tmux was not looked at this time, which says nothing of any tmux pane.
+    pub tmux: Option<Tmux>,
 }
 
-/// Every process's parent and command, from one `ps`, for finding a pane's tmux client when the
-/// pane runs tmux under a wrapper.
-#[derive(Debug, Default)]
-pub struct Procs(Vec<(u32, u32, String)>);
-
-impl Procs {
-    pub fn read() -> Self {
-        let out = Command::new("ps")
-            .args(["-axo", "pid=,ppid=,comm="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        out.map(|out| Self::parse(&String::from_utf8_lossy(&out.stdout)))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn parse(out: &str) -> Self {
-        Self(
-            out.lines()
-                .filter_map(|line| {
-                    let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
-                    let (ppid, comm) = rest.trim_start().split_once(char::is_whitespace)?;
-                    Some((
-                        pid.parse().ok()?,
-                        ppid.parse().ok()?,
-                        comm.trim().to_owned(),
-                    ))
-                })
-                .collect(),
-        )
-    }
-
-    /// The tmux client that is the one tmux child of `parent`: a pane runs one under OpenRig's
-    /// `sh -c ... tmux attach` wrapper, which is what Rex reports as the foreground process. With
-    /// two, which one the pane shows is a guess, so there is none.
-    pub fn tmux_child(&self, parent: u32) -> Option<u32> {
-        let mut found = self
-            .0
-            .iter()
-            .filter(|(_, ppid, comm)| *ppid == parent && comm.rsplit('/').next() == Some("tmux"))
-            .map(|(pid, ..)| *pid);
-        found.next().filter(|_| found.next().is_none())
-    }
-}
-
-/// One `ps` per client, and `tmux list-clients` and `list-panes -a` per socket; a client whose
-/// socket or pane cannot be read is left out.
-pub fn tmux_keys(pids: &[u32]) -> Tmux {
-    let mut sockets: BTreeMap<PathBuf, Vec<u32>> = BTreeMap::new();
-    for &pid in pids {
-        if let Some(socket) = client_socket(pid) {
-            sockets.entry(socket).or_default().push(pid);
+impl Live {
+    fn is_gone(&self, key: &str) -> bool {
+        if key.starts_with("tmux:") {
+            self.tmux.as_ref().is_some_and(|tmux| tmux.is_gone(key))
+        } else {
+            !self.blocks.contains(key)
         }
     }
-    let mut tmux = Tmux::default();
-    for (socket, wanted) in sockets {
-        let Some(name) = socket.file_name().and_then(|n| n.to_str()) else {
-            continue;
+}
+
+/// What the tmux servers behind some clients say. A pane is `tmux:<socket>:<server>:<pane>`, the
+/// key its usage file has.
+#[derive(Debug, Default)]
+pub struct Tmux {
+    /// The pane each client shows, by the client's pid.
+    pub shown: BTreeMap<u32, String>,
+    /// Every pane, shown or not, of each server that answered, by the server's pid: one server's
+    /// socket can have two names.
+    panes: HashMap<u32, HashSet<String>>,
+    not_tmux: HashSet<u32>,
+}
+
+impl Tmux {
+    /// Asks each server once for its clients and all its panes. One that fails, takes too long or
+    /// answers only in part has not answered.
+    pub fn ask(procs: Procs, clients: &[u32]) -> Self {
+        let sockets: BTreeSet<PathBuf> = procs
+            .clients
+            .iter()
+            .filter(|proc| clients.contains(&proc.pid))
+            .filter_map(|proc| socket_of(&proc.args))
+            .collect();
+        let mut tmux = Self {
+            not_tmux: procs.not_tmux,
+            ..Self::default()
         };
-        let ask = |args: &[&str]| {
-            Command::new("tmux")
-                .arg("-S")
-                .arg(&socket)
-                .args(args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                .unwrap_or_default()
-        };
-        let listed = ask(&["list-clients", "-F", "#{client_pid} #{pid} #{pane_id}"]);
-        tmux.shown.extend(clients(&listed, name, &wanted));
-        let listed = ask(&["list-panes", "-a", "-F", "#{pid} #{pane_id}"]);
-        tmux.panes.extend(panes(&listed, name));
+        for socket in sockets {
+            let Some(name) = socket.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(path) = socket.to_str() else {
+                continue;
+            };
+            let clients = "client #{pid} #{pane_id} #{client_pid}";
+            let panes = "pane #{pid} #{pane_id}";
+            let mut args = vec!["-S", path, "list-clients", "-F", clients];
+            args.extend([";", "list-panes", "-a", "-F", panes]);
+            args.extend([";", "display-message", "-p", "end"]);
+            if let Some(out) = crate::hook::tmux(&args) {
+                tmux.hear(&out, name);
+            }
+        }
+        tmux
     }
-    tmux
+
+    fn hear(&mut self, out: &str, socket: &str) -> Option<()> {
+        let mut heard = Self::default();
+        for line in out.strip_suffix("end")?.lines() {
+            let words: Vec<&str> = line.split(' ').collect();
+            match words[..] {
+                ["client", server, pane, client] => {
+                    let key = tmux_key(socket, server, pane);
+                    heard.shown.insert(client.parse().ok()?, key);
+                }
+                ["pane", server, pane] => {
+                    let panes = heard.panes.entry(server.parse().ok()?).or_default();
+                    panes.insert(pane.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        self.shown.append(&mut heard.shown);
+        self.panes.extend(heard.panes);
+        Some(())
+    }
+
+    /// Whether this pane is known to be gone: its server ended, or answered without it. A server
+    /// nobody asked may still have it.
+    fn is_gone(&self, key: &str) -> bool {
+        let mut parts = key.rsplit(':');
+        let (Some(pane), Some(Ok(server))) = (parts.next(), parts.next().map(str::parse)) else {
+            return true;
+        };
+        match self.panes.get(&server) {
+            Some(panes) => !panes.contains(pane),
+            None => self.not_tmux.contains(&server) || !exists(server),
+        }
+    }
 }
 
-/// `list-panes -a` lines (`server_pid pane_id`) as pane keys.
-fn panes(out: &str, socket: &str) -> Vec<String> {
-    out.lines()
-        .filter_map(|line| {
-            let (server, pane) = line.split_once(' ')?;
-            Some(tmux_key(socket, server, pane))
-        })
-        .collect()
+/// Only ESRCH says that no process has this pid.
+fn exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    let sent = unsafe { libc::kill(pid, 0) };
+    sent == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// `list-clients` lines (`client_pid server_pid pane_id`) as each wanted client's pane key.
-fn clients(out: &str, socket: &str, wanted: &[u32]) -> Vec<(u32, String)> {
-    out.lines()
-        .filter_map(|line| {
-            let mut words = line.split(' ');
-            let pid: u32 = words.next()?.parse().ok()?;
-            let (server, pane) = (words.next()?, words.next()?);
-            wanted
-                .contains(&pid)
-                .then(|| (pid, tmux_key(socket, server, pane)))
-        })
-        .collect()
+#[derive(Debug)]
+struct TmuxProc {
+    pid: u32,
+    parent: u32,
+    args: Vec<String>,
+}
+
+/// The processes that run on this host, and what finds a pane's tmux client among them.
+#[derive(Debug, Default)]
+pub struct Procs {
+    clients: Vec<TmuxProc>,
+    /// Those whose name was read and is no tmux at all, client or server.
+    not_tmux: HashSet<u32>,
+}
+
+impl Procs {
+    /// None when the list could not be read, or not to its end.
+    pub fn read() -> Option<Self> {
+        Self::list().filter(|procs| procs.not_tmux.contains(&std::process::id()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn list() -> Option<Self> {
+        /// None for a process that ended while the list was read, or that this user may not see.
+        fn part(pid: u32, name: &str) -> std::io::Result<Option<String>> {
+            match std::fs::read(format!("/proc/{pid}/{name}")) {
+                Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOENT | libc::ESRCH | libc::EPERM | libc::EACCES)
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        let mut procs = Self::default();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            let name = entry.ok()?.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            let Some(comm) = part(pid, "comm").ok()? else {
+                continue;
+            };
+            if !procs.note(pid, comm.trim_end()) {
+                continue;
+            }
+            let (Some(stat), Some(args)) = (part(pid, "stat").ok()?, part(pid, "cmdline").ok()?)
+            else {
+                continue;
+            };
+            // `pid (name) state parent ...`, where the name may have spaces and brackets.
+            let parent = stat.rsplit(") ").next()?.split(' ').nth(1)?.parse().ok()?;
+            let args = args.split_terminator('\0').map(str::to_owned).collect();
+            procs.clients.push(TmuxProc { pid, parent, args });
+        }
+        Some(procs)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn list() -> Option<Self> {
+        let args = ["-axwwo", "pid=,ppid=,ucomm=,args="];
+        crate::hook::output(&["ps", "/bin/ps"], &args).map(|out| Self::parse(&out))
+    }
+
+    #[cfg(any(test, not(target_os = "linux")))]
+    fn parse(out: &str) -> Self {
+        let mut procs = Self::default();
+        for (pid, parent, name, args) in out.lines().filter_map(ps_line) {
+            if procs.note(pid, name) {
+                let args = args.split_whitespace().map(str::to_owned).collect();
+                procs.clients.push(TmuxProc { pid, parent, args });
+            }
+        }
+        procs
+    }
+
+    /// Notes a process by its name, and says whether it is a tmux client.
+    fn note(&mut self, pid: u32, name: &str) -> bool {
+        if !name.contains("tmux") {
+            self.not_tmux.insert(pid);
+        }
+        // `tmux: client` where a program can name itself, which is on Linux.
+        matches!(name, "tmux" | "tmux: client")
+    }
+
+    /// The tmux client a pane shows: its foreground process, or the one tmux child of that: a
+    /// pane runs one under OpenRig's `sh -c ... tmux attach` wrapper, which is what Rex reports
+    /// as the foreground process. With two, which one the pane shows is a guess, so there is none.
+    pub fn client(&self, front: u32) -> Option<u32> {
+        if self.clients.iter().any(|proc| proc.pid == front) {
+            return Some(front);
+        }
+        let mut found = self.clients.iter().filter(|proc| proc.parent == front);
+        found
+            .next()
+            .filter(|_| found.next().is_none())
+            .map(|proc| proc.pid)
+    }
+}
+
+/// A `ps` line as its pid, parent, name and command line.
+#[cfg(any(test, not(target_os = "linux")))]
+fn ps_line(line: &str) -> Option<(u32, u32, &str, &str)> {
+    fn word(text: &str) -> Option<(&str, &str)> {
+        text.trim_start().split_once(char::is_whitespace)
+    }
+    let (pid, rest) = word(line)?;
+    let (parent, rest) = word(rest)?;
+    let (name, args) = word(rest).unwrap_or((rest.trim_start(), ""));
+    Some((pid.parse().ok()?, parent.parse().ok()?, name, args))
 }
 
 /// The socket a tmux client talks to, from its command line: `-S path`, `-L name`, or the
 /// default one.
-fn client_socket(pid: u32) -> Option<PathBuf> {
-    let out = Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    socket_of(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn socket_of(args: &str) -> Option<PathBuf> {
-    let words: Vec<&str> = args.split_whitespace().collect();
-    if words.is_empty() {
+fn socket_of(args: &[String]) -> Option<PathBuf> {
+    if args.is_empty() {
         return None;
     }
     let dir = || {
         let base = std::env::var_os("TMUX_TMPDIR").unwrap_or_else(|| "/tmp".into());
         PathBuf::from(base).join(format!("tmux-{}", unsafe { libc::getuid() }))
     };
-    for (i, word) in words.iter().enumerate() {
-        let next = || words.get(i + 1).map(|w| (*w).to_owned());
-        match *word {
+    for (i, word) in args.iter().enumerate() {
+        let next = || args.get(i + 1);
+        match word.as_str() {
             "-S" => return next().map(PathBuf::from),
             "-L" => return next().map(|name| dir().join(name)),
-            w if w.starts_with("-S") && w.len() > 2 => return Some(PathBuf::from(&w[2..])),
-            w if w.starts_with("-L") && w.len() > 2 => return Some(dir().join(&w[2..])),
+            w if w.starts_with("-S") => return Some(PathBuf::from(&w[2..])),
+            w if w.starts_with("-L") => return Some(dir().join(&w[2..])),
             _ => {}
         }
     }
@@ -689,28 +800,54 @@ mod tests {
     #[test]
     fn a_wrappers_tmux_child_is_its_client() {
         let procs = Procs::parse(
-            "    1     0 /sbin/launchd\n  \
-             200     1 /usr/local/bin/tmux\n  \
-             310   100 /bin/sh\n  \
-             311   310 /usr/local/bin/tmux\n  \
-             320   100 /bin/sh\n  \
-             321   320 /usr/bin/tail\n  \
-             330   100 /Apps/My Tool/tmux\n  \
-             410   400 /bin/sh\n  \
-             411   410 /usr/local/bin/tmux\n  \
-             412   410 /usr/local/bin/tmux\n  \
+            "    1     0 launchd          /sbin/launchd\n  \
+             200     1 tmux             tmux -L seats new-session -d\n  \
+             310   100 sh               /bin/sh -c tmux attach\n  \
+             311   310 tmux             /usr/local/bin/tmux -L seats attach\n  \
+             320   100 sh               /bin/sh -c tail\n  \
+             321   320 tail             tail -f tmux\n  \
+             330   100 tmux             /Apps/My Tool/tmux attach\n  \
+             410   400 sh               sh\n  \
+             411   410 tmux             tmux attach\n  \
+             412   410 tmux             tmux attach\n  \
+             500   100 zsh\n  \
              garbage\n",
         );
-        assert_eq!(procs.tmux_child(310), Some(311), "tmux under its wrapper");
-        assert_eq!(procs.tmux_child(320), None, "a wrapper of something else");
-        assert_eq!(procs.tmux_child(311), None, "a client has no client");
-        assert_eq!(procs.tmux_child(100), Some(330), "a path with a space");
+        assert_eq!(procs.client(310), Some(311), "tmux under its wrapper");
+        assert_eq!(procs.client(320), None, "a wrapper of something else");
+        assert_eq!(procs.client(311), Some(311), "tmux itself in front");
+        assert_eq!(procs.client(100), Some(330), "a path with a space");
         assert_eq!(
-            procs.tmux_child(410),
+            procs.client(410),
             None,
             "two tmux children: which is shown is a guess"
         );
-        assert_eq!(Procs::default().tmux_child(1), None);
+        assert_eq!(Procs::default().client(1), None);
+        assert_eq!(
+            procs.not_tmux,
+            HashSet::from([1, 310, 320, 321, 410, 500]),
+            "every pid read, but tmux's own"
+        );
+    }
+
+    #[test]
+    fn a_client_is_known_by_the_name_linux_shows_too_and_a_server_is_not_one() {
+        let mut procs = Procs::default();
+        assert!(procs.note(10, "tmux"));
+        assert!(procs.note(11, "tmux: client"));
+        assert!(!procs.note(12, "tmux: server"));
+        assert!(!procs.note(13, "sh"));
+        assert_eq!(procs.not_tmux, HashSet::from([13]));
+    }
+
+    #[test]
+    fn this_hosts_processes_are_read_whole() {
+        let procs = Procs::read().expect("a list with this process in it");
+        assert!(
+            procs
+                .not_tmux
+                .contains(&std::os::unix::process::parent_id())
+        );
     }
 
     fn full() -> Usage {
@@ -1070,7 +1207,10 @@ mod tests {
         let held = PaneLock::take(dir.path(), "block:live", Duration::from_millis(50)).unwrap();
         let lock = lock_path(dir.path(), "block:live");
         age(&lock, ORPHAN_AFTER * 3);
-        let live = BTreeSet::from(["block:live".to_owned()]);
+        let live = Live {
+            blocks: BTreeSet::from(["block:live".to_owned()]),
+            tmux: None,
+        };
         let mut files = Files::default();
         files.read(dir.path(), Some(&live), now);
         assert!(
@@ -1273,19 +1413,44 @@ mod tests {
         assert_eq!(own_key(None, None, Some("")), None);
     }
 
+    fn heard(out: &str, socket: &str) -> Option<Tmux> {
+        let mut tmux = Tmux::default();
+        tmux.hear(out, socket).map(|()| tmux)
+    }
+
     #[test]
     fn a_tmux_client_is_joined_to_its_server_and_pane() {
-        let out = "4242 1234 %3\n5151 1234 %0\nbad line\n";
+        let tmux = heard("client 1234 %3 4242\npane 1234 %3\nend", "default").unwrap();
         assert_eq!(
-            clients(out, "default", &[4242]),
-            [(4242, "tmux:default:1234:%3".to_owned())],
+            tmux.shown,
+            BTreeMap::from([(4242, "tmux:default:1234:%3".to_owned())]),
             "the key the pane's own `rexboard usage` wrote"
         );
     }
 
     #[test]
+    fn a_tmux_answer_counts_only_when_it_is_whole() {
+        let mut tmux = Tmux::default();
+        for part in [
+            "",
+            "client 1234 %3 4242\npane 1234 %3",
+            "client 1234 %3 4242\npane 1234 %3\npane 12",
+            "no server running on /tmp/tmux-501/default",
+            "pane 1234 %3\nsomething else\nend",
+            "pane x %3\nend",
+        ] {
+            assert_eq!(tmux.hear(part, "default"), None, "{part:?}");
+            assert!(tmux.shown.is_empty() && tmux.panes.is_empty());
+        }
+    }
+
+    #[test]
     fn a_tmux_clients_socket_comes_from_its_command_line() {
-        let named = |args: &str| socket_of(args).map(|p| p.file_name().unwrap().to_owned());
+        let socket = |args: &str| {
+            let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+            socket_of(&args)
+        };
+        let named = |args: &str| socket(args).map(|p| p.file_name().unwrap().to_owned());
         assert_eq!(named("tmux attach -t seat").unwrap(), "default");
         assert_eq!(
             named("/opt/homebrew/bin/tmux -L sysmon attach -t sysmon").unwrap(),
@@ -1293,47 +1458,92 @@ mod tests {
         );
         assert_eq!(named("tmux -Lseats attach").unwrap(), "seats");
         assert_eq!(
-            socket_of("tmux -S /var/run/s attach"),
+            socket("tmux -S /var/run/s attach"),
             Some(PathBuf::from("/var/run/s"))
         );
-        assert_eq!(socket_of(""), None, "the client is gone");
+        assert_eq!(socket(""), None, "the client is gone");
     }
 
     #[test]
-    fn a_tmux_pane_no_client_shows_still_keeps_its_old_file() {
+    fn a_tmux_pane_is_gone_only_when_its_server_ended_or_answered_without_it() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let runs = std::process::id();
+        let gone = |tmux: Option<&Tmux>, server: u32, pane: &str| {
+            let key = tmux_key("seats", &server.to_string(), pane);
+            tmux.is_some_and(|tmux| tmux.is_gone(&key))
+        };
+        let silent = Tmux::default();
+        assert!(!gone(Some(&silent), runs, "%5"), "nobody asked its server");
+        assert!(gone(Some(&silent), ended, "%5"), "its server ended");
+        let answered = heard(
+            &format!("client {runs} %3 4242\npane {runs} %3\npane {runs} %5\nend"),
+            "seats",
+        );
+        assert!(
+            !gone(answered.as_ref(), runs, "%5"),
+            "in a window not shown"
+        );
+        assert!(gone(answered.as_ref(), runs, "%6"), "not in the answer");
+        let linked = answered.map(|tmux| tmux.is_gone(&format!("tmux:by-link:{runs}:%5")));
+        assert_eq!(linked, Some(false), "the same server by another name");
+        let reused = Tmux {
+            not_tmux: HashSet::from([runs]),
+            ..Tmux::default()
+        };
+        assert!(
+            gone(Some(&reused), runs, "%5"),
+            "its pid is another program"
+        );
+        assert!(exists(1), "one this user may not signal");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_now_is_not_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "block:a", "codex", &full(), None, Utc::now()).unwrap();
+        let path = dir.path().join("usage/block-a.json");
+        age(&path, ORPHAN_AFTER * 3);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let live = Live {
+            blocks: BTreeSet::from(["block:a".to_owned()]),
+            tmux: None,
+        };
+        Files::default().read(dir.path(), Some(&live), Utc::now());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_scan_that_did_not_look_at_tmux_removes_no_tmux_file() {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();
-        let usage = Usage {
-            ctx_pct: Some(41),
-            ..Usage::default()
+        let usage = dir.path().join("usage");
+        for key in ["tmux:seats:x:%5", "block:gone"] {
+            write(dir.path(), key, "codex", &full(), None, now).unwrap();
+        }
+        std::fs::write(usage.join("tmux-seats-1--6.json"), "{").unwrap();
+        for file in std::fs::read_dir(&usage).unwrap() {
+            age(&file.unwrap().path(), ORPHAN_AFTER * 3);
+        }
+        let mut live = Live::default();
+        let left = |live: &Live| {
+            Files::default().read(dir.path(), Some(live), now);
+            let mut names: Vec<_> = std::fs::read_dir(&usage)
+                .unwrap()
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
         };
-        // The client shows %3; the agent in %5 sits in a window nobody looks at.
-        write(
-            dir.path(),
-            "tmux:seats:1234:%5",
-            "claude-code",
-            &usage,
-            None,
-            now,
-        )
-        .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(dir.path().join("usage/tmux-seats-1234--5.json"))
-            .unwrap()
-            .set_modified(SystemTime::from(now - ORPHAN_AFTER * 3))
-            .unwrap();
-        let shown = clients("4242 1234 %3\n", "seats", &[4242]);
-        let live: BTreeSet<String> = shown
-            .into_iter()
-            .map(|(_, key)| key)
-            .chain(panes("1234 %3\n1234 %5\n", "seats"))
-            .collect();
-        let read = Files::default().read(dir.path(), Some(&live), now);
         assert_eq!(
-            read["tmux:seats:1234:%5"], usage,
-            "every pane on the server is live"
+            left(&live),
+            ["tmux-seats-1--6.json", "tmux-seats-x--5.json"],
+            "the plain pane's went"
         );
+        live.tmux = Some(Tmux::default());
+        assert!(left(&live).is_empty(), "no server and no usage in them");
     }
 
     #[test]
@@ -1360,7 +1570,10 @@ mod tests {
         let read = files.read(dir.path(), None, now);
         assert_eq!(read.len(), 1, "{read:?}");
         assert_eq!(read["tmux:default:1234:%3"], usage);
-        let live = BTreeSet::from(["tmux:default:1234:%3".to_owned()]);
+        let live = Live {
+            tmux: heard("pane 1234 %3\nend", "default"),
+            ..Live::default()
+        };
         let later = now + chrono::Duration::minutes(30);
         assert_eq!(
             files.read(dir.path(), Some(&live), later),
@@ -1413,7 +1626,10 @@ mod tests {
                 .set_modified(at)
                 .unwrap();
         };
-        let live = BTreeSet::from(["block:live".to_owned()]);
+        let live = Live {
+            blocks: BTreeSet::from(["block:live".to_owned()]),
+            tmux: None,
+        };
         let mut files = Files::default();
         assert_eq!(files.read(dir.path(), Some(&live), now).len(), 3);
         // Same modified time, new bytes: the scan keeps what it read.
@@ -1452,7 +1668,7 @@ mod tests {
         for name in ["block-live.json", "block-gone.json", "left.json.4242"] {
             age(name, ORPHAN_AFTER * 2);
         }
-        let left = |files: &mut Files, live: Option<&BTreeSet<String>>| {
+        let left = |files: &mut Files, live: Option<&Live>| {
             files.read(dir.path(), live, now);
             let mut names: Vec<_> = std::fs::read_dir(&usage_dir)
                 .unwrap()
