@@ -29,7 +29,8 @@ pub fn jump(target: &str, json: bool) -> Result<()> {
             serde_json::from_value(client::call(&json!({ "cmd": "rows" }))?).map_err(|err| {
                 Error::serve(format!("serve sent rows in an unexpected shape: {err}"))
             })?;
-        find(rows.rows, target)?
+        let target = rows.shown_key(target);
+        find(rows.rows, &target)?
     };
     go(&row)?;
     done(&row, json);

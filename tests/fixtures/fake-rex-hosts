@@ -20,8 +20,11 @@ case " $* " in
     exit 1
     ;;
   *" do - "*)
-    cat >/dev/null
-    cat "$d/snapshot.json"
+    case "$(cat)" in
+      *session.focus_block*) echo '{"ok":true}' ;;
+      *rex.args.name*) cat "$d/same.json" ;;
+      *) cat "$d/snapshot.json" ;;
+    esac
     ;;
   " hosts --json ")
     sep=

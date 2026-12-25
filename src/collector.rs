@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::event::{self, Event};
@@ -379,6 +379,18 @@ impl Servers {
     }
 }
 
+/// `local` if `name` reaches this machine's own Rex server, else `name`.
+pub fn this_machine_or(name: &str) -> &str {
+    let same = name != "local"
+        && rex::run_script(None, include_str!("lua/same.lua"), &json!({ "name": name }))
+            .is_ok_and(|reply| reply["same"] == true);
+    if !same {
+        return name;
+    }
+    eprintln!("note: {name} shows under local");
+    "local"
+}
+
 /// Remote host labels from `rex hosts --json`, less `hosts.exclude` in config.toml.
 pub fn hosts() -> Result<Vec<String>> {
     hosts_without(&crate::config::load()?.hosts.exclude)
@@ -434,8 +446,6 @@ pub fn hosts_without(exclude: &[String]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use serde_json::json;
 
     use super::*;
 

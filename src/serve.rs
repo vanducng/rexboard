@@ -690,10 +690,23 @@ impl Reducer {
         changed
     }
 
+    fn names_besides(&self, host: &str) -> Vec<String> {
+        let others = self.servers.others(host).into_iter();
+        others.map(|(name, _)| name).collect()
+    }
+
+    fn also_named(&self) -> BTreeMap<&str, Vec<String>> {
+        let hosts = self.hosts.keys();
+        hosts
+            .map(|host| (host.as_str(), self.names_besides(host)))
+            .filter(|(_, others)| !others.is_empty())
+            .collect()
+    }
+
     fn other_ids(&self, id: &favorites::Id) -> Vec<favorites::Id> {
-        let others = self.servers.others(&id.host).into_iter();
+        let others = self.names_besides(&id.host).into_iter();
         others
-            .map(|(host, _)| favorites::Id { host, ..id.clone() })
+            .map(|host| favorites::Id { host, ..id.clone() })
             .collect()
     }
 
@@ -707,11 +720,9 @@ impl Reducer {
             .position(|row| row.key == id || row.pane.block_id == id)
             .or_else(|| {
                 let (host, block) = id.split_once('/')?;
-                let others = self.servers.others(host);
-                rows.iter().position(|row| {
-                    row.pane.block_id == block
-                        && others.iter().any(|(name, _)| *name == row.pane.host)
-                })
+                let others = self.names_besides(host);
+                rows.iter()
+                    .position(|row| row.pane.block_id == block && others.contains(&row.pane.host))
             })
     }
 
@@ -799,7 +810,7 @@ impl Reducer {
     /// Marks the rows the rules, the extensions, the user's `*` mark and the letters they gave:
     /// `config` first, then `favorite`, and `letter` last among the sources.
     fn mark(&self, rows: &mut [Row]) {
-        self.marks.apply(rows);
+        self.marks.apply(rows, |host| self.names_besides(host));
         self.favorites.apply(rows);
         for row in rows.iter_mut() {
             let elsewhere = self.ids_elsewhere(row);
@@ -826,10 +837,7 @@ impl Reducer {
         let now = chrono::Utc::now();
         let mut rows = self.board.rows(now);
         self.mark(&mut rows);
-        let at_key = key.map(|key| {
-            rows.iter()
-                .find(|row| row.key == key || row.pane.block_id == key)
-        });
+        let at_key = key.map(|key| self.position_under_any_name(&rows, key).map(|at| &rows[at]));
         if letter.is_some_and(|letter| !letter.is_ascii_lowercase()) {
             return error_line("USAGE", "a mark is a letter from a to z");
         }
@@ -1149,6 +1157,7 @@ impl Reducer {
             "rows": rows,
             "hosts": self.hosts,
             "host_errors": self.host_errors,
+            "also_named": self.also_named(),
             "config_problem": self.config_bad,
             "extensions": self.extensions.states,
             "fields": self.extensions.fields(),
@@ -1176,18 +1185,23 @@ impl Reducer {
                 self.subscribers.add(reply, self.ready());
                 return;
             }
-            Request::Seen { key, jump } => match split(&key) {
-                Some(row) if self.board.mark_seen(&row) => {
-                    if jump && self.jumps.last() != Some(&key) {
-                        self.jumps.push(key.clone());
-                        let extra = self.jumps.len().saturating_sub(2);
-                        self.jumps.drain(..extra);
+            Request::Seen { key, jump } => {
+                let rows = self.board.rows(chrono::Utc::now());
+                let at = self.position_under_any_name(&rows, &key);
+                let key = at.map_or(key, |at| rows[at].key.clone());
+                match split(&key) {
+                    Some(row) if self.board.mark_seen(&row) => {
+                        if jump && self.jumps.last() != Some(&key) {
+                            self.jumps.push(key.clone());
+                            let extra = self.jumps.len().saturating_sub(2);
+                            self.jumps.drain(..extra);
+                        }
+                        self.rows_changed();
+                        json!({ "v": VERSION, "ok": true, "key": key })
                     }
-                    self.rows_changed();
-                    json!({ "v": VERSION, "ok": true, "key": key })
+                    _ => error_line("NOT_FOUND", &format!("no pane {key}")),
                 }
-                _ => error_line("NOT_FOUND", &format!("no pane {key}")),
-            },
+            }
             Request::Next {
                 after,
                 back,

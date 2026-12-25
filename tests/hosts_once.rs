@@ -355,6 +355,131 @@ fn what_was_saved_under_the_hidden_name_finds_the_pane() {
     assert_eq!(seat_a()["marked_by"], json!(["letter"]));
 }
 
+fn listed_twice() -> Home {
+    let home = Home::new(&["studio"]);
+    let mut done = sessions(&["seat-a", "seat-l"]);
+    for block in done[0]["windows"][0]["blocks"].as_array_mut().unwrap() {
+        block["records"][0]["state"] = "done".into();
+    }
+    for name in ["local", "studio"] {
+        let line = json!({ "v": 1, "type": "snapshot", "server": "one", "sessions": done });
+        fs::write(home.at(&format!("rex/{name}.ndjson")), format!("{line}\n")).unwrap();
+    }
+    fs::write(
+        home.at("rex/snapshot.json"),
+        json!({ "hosts": [
+            { "host": "local", "server": "one", "sessions": done },
+            { "host": "studio", "server": "one", "sessions": done },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(home.at("rex/same.json"), r#"{"same":true}"#).unwrap();
+    home
+}
+
+const BOTH: [&str; 2] = ["local/block:seat-a", "local/block:seat-l"];
+
+#[test]
+fn the_hidden_name_still_works_with_host() {
+    let home = listed_twice();
+    home.wait_for_panes(&BOTH);
+
+    for args in [
+        &["ls", "--json", "--host", "studio"][..],
+        &["ls", "--direct", "--json", "--host", "studio"],
+    ] {
+        let out = home.run(args);
+        assert_eq!(
+            keys(&serde_json::from_slice(&out.stdout).unwrap()),
+            BOTH,
+            "{args:?}"
+        );
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("studio shows under local"),
+            "{args:?}: {said}"
+        );
+    }
+    for args in [
+        &["watch", "--json", "--host", "studio", "--for", "2"][..],
+        &[
+            "watch", "--direct", "--json", "--host", "studio", "--for", "2",
+        ],
+    ] {
+        let out = home.run(args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let last = text.lines().last().unwrap();
+        assert_eq!(keys(&serde_json::from_str(last).unwrap()), BOTH, "{args:?}");
+    }
+    let out = home.run(&["watch", "--raw", "--host", "studio", "--for", "2"]);
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(raw.contains(r#""host":"studio""#), "{raw}");
+    assert!(!raw.contains(r#""host":"local""#), "{raw}");
+    let seen = home.json(&["seen", "--all-done", "--host", "studio", "--json"]);
+    assert_eq!(seen["keys"].as_array().unwrap().len(), 2, "{seen}");
+}
+
+#[test]
+fn a_mark_rule_naming_the_hidden_name_marks_the_rows() {
+    for pattern in ["studio", "stu*"] {
+        let home = listed_twice();
+        fs::create_dir_all(home.at("config/rexboard")).unwrap();
+        fs::write(
+            home.at("config/rexboard/config.toml"),
+            format!("[[mark]]\nhost = \"{pattern}\"\n"),
+        )
+        .unwrap();
+        home.wait_for_panes(&BOTH);
+
+        for args in [&["ls", "--json"][..], &["ls", "--direct", "--json"]] {
+            let rows = home.json(args);
+            for row in rows.as_array().unwrap() {
+                assert_eq!(row["marked_by"], json!(["config"]), "{pattern} {args:?}");
+            }
+        }
+        let out = home.run(&["watch", "--direct", "--json", "--for", "2"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .contains(r#""marked_by":["config"]"#),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_key_naming_the_hidden_name_finds_its_pane() {
+    let home = listed_twice();
+    home.wait_for_panes(&BOTH);
+    let key = "studio/block:seat-a";
+    let row = || home.json(&["ls", "--json"]);
+
+    assert_eq!(
+        home.json(&["show", key, "--json"])["key"],
+        "local/block:seat-a"
+    );
+    home.run(&["mark", "set", "a", "--key", key]);
+    let marked = row();
+    let marked = marked
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["letter"] == "a");
+    assert_eq!(marked.unwrap()["key"], "local/block:seat-a");
+    home.run(&["mark", "clear", "a"]);
+    home.run(&["seen", key]);
+    let seen = row();
+    let seen = seen.as_array().unwrap().iter().find(|r| r["seen"] == true);
+    assert_eq!(seen.unwrap()["key"], "local/block:seat-a");
+    assert_eq!(
+        home.json(&["jump", "studio/block:seat-l", "--json"])["key"],
+        "local/block:seat-l"
+    );
+}
+
 #[test]
 fn the_direct_paths_show_each_pane_once() {
     let home = Home::new(&["studio", "mini"]);
@@ -419,8 +544,11 @@ for _, name in ipairs({ "lib.lua", script }) do
   source[#source + 1] = file:read("*a")
   file:close()
 end
+rex.args = script == "same.lua" and { name = "mini" } or nil
 local out = assert(load(table.concat(source, "\n")))()
-if out then
+if script == "same.lua" then
+  print("same " .. tostring(out.same))
+elseif out then
   for _, host in ipairs(out.hosts) do print(host.host .. " " .. host.server) end
   print("local_listed " .. tostring(out.local_listed))
 end
@@ -443,6 +571,7 @@ end
     };
 
     assert_eq!(said("observer.lua"), "observer one\n");
+    assert_eq!(said("same.lua"), "same false\n");
     assert_eq!(
         said("snapshot.lua"),
         "local one\nmini two\nlocal_listed true\n"

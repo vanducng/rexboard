@@ -506,7 +506,9 @@ The hosts serve watches, as the board's top bar sees them: this host as `local` 
 
 Rex can reach one server under several names, such as this machine saved as a host in its own list. Its panes show once, under `local` if that is one of the names, else under the first name in A-Z order. Each other name stays `up` with 0 rows and the `error` `same Rex server as NAME`, and `serve.log` says so once. When the shown name goes down or leaves `rex hosts`, the panes show under the next one. `ls --direct` and `watch --direct` do the same and warn on stderr; `watch --raw` prints every name's own lines.
 
-Names are matched by the server's `instance_id`, so a server that gives none is never merged. A favorite, a letter and `jump -` saved under another name of a server still find its pane. A kept group or a `[[mark]]` rule that names a hidden host matches nothing: use the shown name.
+Names are matched by the server's `instance_id`, so a server that gives none is never merged.
+
+A hidden name keeps working where you typed it: `--host`, the `host` of a `[[mark]]` rule (a glob too), a key such as `studio/BLOCK_ID`, and a favorite, a letter or `jump -` saved under it. The rows carry the shown name, and `--host` says so on stderr. A kept group (`+`, `--keep`) and a `host:` filter match the shown name only. `ls --direct --host` asks only that host and this machine, so a second name of another remote machine keeps the name you asked for.
 
 A host that `rex hosts` calls `local` is not asked, since `local` means this machine; `serve.log` says so.
 

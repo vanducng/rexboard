@@ -123,10 +123,13 @@ pub fn execute(cli: &Cli) -> Result<()> {
 
 fn ls(args: &LsArgs, json: bool) -> Result<()> {
     let config = config::load()?;
+    let asked = args.host.as_deref();
+    let want = asked.map(collector::this_machine_or);
+    let asked_as = asked.filter(|_| asked != want);
     let value = rex::run_script(
         None,
         rex::SNAPSHOT,
-        &json!({ "host": args.host, "exclude": config.hosts.exclude }),
+        &json!({ "host": want, "exclude": config.hosts.exclude }),
     )?;
     let rex_version = value["rex_version"].as_str().map(str::to_owned);
     let local_listed = value["local_listed"] == true;
@@ -199,7 +202,7 @@ fn ls(args: &LsArgs, json: bool) -> Result<()> {
     for why in &marks.skipped {
         eprintln!("warning: config.toml {why}");
     }
-    marks.apply(&mut rows);
+    marks.apply(&mut rows, |host| other_names(&servers, host, asked_as));
     if let Some(source) = &args.marked {
         rows.retain(|row| row.marked_by_source(source));
     }
@@ -243,7 +246,14 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
             &["rexboard watch --json", "rexboard watch --raw"],
         ));
     }
-    let hosts = watch_hosts(args.host.as_deref())?;
+    let asked = args.host.as_deref();
+    let want = if args.raw {
+        asked
+    } else {
+        asked.map(collector::this_machine_or)
+    };
+    let hosts = watch_hosts(want)?;
+    let asked_as = asked.filter(|_| asked != want).map(str::to_owned);
     let marks = marks::Marks::new(config::load()?.mark.as_ref());
     for why in &marks.skipped {
         eprintln!("warning: config.toml {why}");
@@ -269,7 +279,7 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
     while !interrupted() && deadline.is_none_or(|d| Instant::now() < d) {
         if due.is_some_and(|due| Instant::now() >= due) {
             due = None;
-            if print_rows(&mut out, &board, &marks).is_err() {
+            if print_rows(&mut out, &board, &marks, &servers, asked_as.as_deref()).is_err() {
                 return Ok(());
             }
         }
@@ -337,9 +347,15 @@ fn watch(args: &WatchArgs, json: bool) -> Result<()> {
         }
     }
     if due.is_some() {
-        let _ = print_rows(&mut out, &board, &marks);
+        let _ = print_rows(&mut out, &board, &marks, &servers, asked_as.as_deref());
     }
     Ok(())
+}
+
+/// `asked_as` is a name given to `--host` that was never watched itself.
+fn other_names(servers: &Servers, host: &str, asked_as: Option<&str>) -> Vec<String> {
+    let others = servers.others(host).into_iter().map(|(name, _)| name);
+    others.chain(asked_as.map(str::to_owned)).collect()
 }
 
 fn shown_under(name: &str, first: &str) -> String {
@@ -389,13 +405,19 @@ fn stop_host(failed: &mut BTreeSet<String>, hosts: usize, host: &str, err: Error
     Ok(())
 }
 
-fn print_rows(out: &mut impl Write, board: &Board, marks: &marks::Marks) -> std::io::Result<()> {
+fn print_rows(
+    out: &mut impl Write,
+    board: &Board,
+    marks: &marks::Marks,
+    servers: &Servers,
+    asked_as: Option<&str>,
+) -> std::io::Result<()> {
     let mut rows: Vec<_> = board
         .rows(chrono::Utc::now())
         .into_iter()
         .filter(|row| row.pane.is_agent())
         .collect();
-    marks.apply(&mut rows);
+    marks.apply(&mut rows, |host| other_names(servers, host, asked_as));
     writeln!(out, "{}", serde_json::to_string(&rows)?)?;
     out.flush()
 }

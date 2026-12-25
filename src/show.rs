@@ -24,10 +24,11 @@ pub(crate) fn find(key: &str) -> Result<(Row, Vec<Field>)> {
         ));
     }
     let rows = client::current()?;
+    let shown = rows.shown_key(key);
     let row = rows
         .rows
         .into_iter()
-        .find(|row| row.key == key)
+        .find(|row| row.key == shown)
         .ok_or_else(|| Error::NotFound(format!("no pane {key}")))?;
     Ok((row, rows.fields))
 }

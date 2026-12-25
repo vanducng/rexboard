@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,9 +48,33 @@ pub struct Rows {
     /// Why a host is down or stopped.
     #[serde(default)]
     pub host_errors: BTreeMap<String, String>,
+    /// Each host's other names on the same Rex server.
+    #[serde(default)]
+    pub also_named: BTreeMap<String, Vec<String>>,
     /// Set while config.toml cannot be read; serve works without it.
     #[serde(default)]
     pub config_problem: Option<crate::config::Bad>,
+}
+
+impl Rows {
+    /// The host that shows `name`'s panes: `name`, unless another name of its server does.
+    pub fn shown_host<'a>(&'a self, name: &'a str) -> &'a str {
+        let has_rows = |host: &str| self.rows.iter().any(|row| row.pane.host == host);
+        if has_rows(name) {
+            return name;
+        }
+        let mut others = self.also_named.get(name).into_iter().flatten();
+        others
+            .find(|other| has_rows(other))
+            .map_or(name, String::as_str)
+    }
+
+    pub fn shown_key(&self, key: &str) -> String {
+        match key.split_once('/') {
+            Some((host, block)) => format!("{}/{block}", self.shown_host(host)),
+            None => key.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -475,8 +500,12 @@ fn pick(mut rows: Rows, host: Option<&str>, all: bool) -> Result<Vec<Row>> {
                 &["rex hosts", "rexboard ls"],
             ));
         }
-        rows.hosts.retain(|h, _| h == want);
-        rows.rows.retain(|row| row.pane.host == want);
+        let shown = rows.shown_host(want).to_owned();
+        if shown != want {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| eprintln!("note: {want} shows under {shown}"));
+        }
+        rows.rows.retain(|row| row.pane.host == shown);
     }
     Ok(rows
         .rows
