@@ -31,8 +31,9 @@ impl Place {
             .env("XDG_CONFIG_HOME", self.at("config"))
             .env(
                 "REXBOARD_REX",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rex"),
-            );
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ending-rex"),
+            )
+            .env("REXBOARD_TEST_PLACE", self.dir.path());
         cmd
     }
 
@@ -229,6 +230,17 @@ fn a_start_says_once_that_the_last_serve_did_not_stop() {
     wait_for("the killed serve to be gone", || unsafe {
         libc::kill(pid, 0) != 0
     });
+    // Starts that fail on their own are not crashes.
+    std::fs::create_dir(place.at("bin")).unwrap();
+    for _ in 0..2 {
+        let failed = place
+            .command(&["serve"])
+            .env_remove("REXBOARD_REX")
+            .env("PATH", place.at("bin"))
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+    }
     place.ok(&["serve"]);
     assert_eq!(
         place.says(&format!("serve {pid} {ended}")),

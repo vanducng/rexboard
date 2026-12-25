@@ -152,7 +152,7 @@ pub fn run() -> Result<()> {
         ..Record::default()
     })?;
     paths.tighten();
-    if previous.pid > 0 && paths.socket.exists() {
+    if !previous.rex.is_empty() && paths.socket.exists() {
         eprintln!("serve {} ended without stopping", previous.pid);
     }
     state::sweep(&previous);
