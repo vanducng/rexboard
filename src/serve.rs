@@ -618,6 +618,7 @@ impl Reducer {
             self.collectors.remove(&host);
             self.hosts.remove(&host);
             self.host_errors.remove(&host);
+            self.marks_awaiting.remove(&host);
             let step = Step {
                 forget: vec![host.clone()],
                 restart: self.servers.remove(&host),
@@ -760,14 +761,12 @@ impl Reducer {
             }
             HostEvent::Event(Event::Snapshot { .. }, _) => {
                 let first = self.restored.insert(host.to_owned());
-                if first {
-                    changed.extend(self.board.restore(host, &self.memory));
-                }
+                let moved = self.marks_awaiting.remove(host);
                 // Before serve is ready nothing was on a board, so a name's own saved marks stand.
-                if let Some(marks) = self.marks_awaiting.remove(host)
-                    && (!first || self.announced)
-                {
-                    changed.extend(self.board.restore(host, &marks));
+                match moved.filter(|marks| !marks.is_empty() && (!first || self.announced)) {
+                    Some(marks) => changed.extend(self.board.restore(host, &marks)),
+                    None if first => changed.extend(self.board.restore(host, &self.memory)),
+                    None => {}
                 }
                 self.hosts.insert(host.to_owned(), "up");
                 self.host_errors.remove(host);

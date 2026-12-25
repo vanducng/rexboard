@@ -118,8 +118,13 @@ impl Home {
     fn wait_for_panes(&self, want: &[&str]) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let have = self.panes();
-            if have == want {
+            // `ls` fails while no name is connected, as between one going down and the next.
+            let out = self.command(&["ls", "--json"]).output().unwrap();
+            let have = out
+                .status
+                .success()
+                .then(|| keys(&serde_json::from_slice(&out.stdout).unwrap()));
+            if have.as_ref().is_some_and(|have| have == want) {
                 return;
             }
             assert!(Instant::now() < deadline, "want {want:?}, have {have:?}");
@@ -358,6 +363,25 @@ fn a_hidden_names_old_marks_do_not_come_back_when_it_takes_over() {
     let row = home.row("studio/block:seat-a");
     assert_eq!(row["seen"], false, "{row}");
     assert_ne!(row["since"], "2025-12-01T00:00:00.000Z");
+}
+
+#[test]
+fn old_marks_of_a_name_that_was_off_do_not_hide_a_new_result() {
+    let home = Home::new(&["studio"]);
+    home.serves("local", Some("one"), &["seat-a"]);
+    // The same server, whose pane has a result by the time the second name takes over.
+    let result =
+        json!({ "v": 1, "type": "snapshot", "server": "one", "sessions": done(&["seat-a"]) });
+    fs::write(home.at("rex/studio.ndjson"), format!("{result}\n")).unwrap();
+    home.saved("studio/block:seat-a", true, "2025-12-01T00:00:00.000Z");
+    home.down("studio", true);
+    home.wait_for_panes(&["local/block:seat-a"]);
+
+    home.down("local", true);
+    home.down("studio", false);
+    home.wait_for_panes(&["studio/block:seat-a"]);
+    let row = home.row("studio/block:seat-a");
+    assert_eq!(row["seen"], false, "{row}");
 }
 
 #[test]
