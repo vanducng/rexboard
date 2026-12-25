@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -331,6 +332,7 @@ fn notice(paths: &Paths, line: &str) {
     if let Ok(mut log) = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(paths.log())
     {
         let _ = writeln!(log, "{line}");
@@ -349,6 +351,7 @@ fn start(paths: &Paths) -> Result<u32> {
     let log = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&log_path)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["serve", "--foreground"])

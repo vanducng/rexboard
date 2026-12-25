@@ -126,7 +126,7 @@ serve uses std threads and channels, with no async runtime. Collectors, extensio
 
 | Path | What |
 | --- | --- |
-| `$XDG_STATE_HOME/rexboard/` (default `~/.local/state/rexboard/`) | The state dir, mode 0700 |
+| `$XDG_STATE_HOME/rexboard/` (default `~/.local/state/rexboard/`) | The state dir, mode 0700, whichever command creates it. `serve.log`, `transitions.jsonl` and the files in `usage/` are created 0600. When serve starts it removes any wider permission from the dir, `usage/` and those files; it leaves a symlink and its target as they are, and logs a mode it cannot change |
 | `serve.lock` | The `flock` that keeps serve to one instance, plus `{pid, rex, children}`: serve's pid, the `rex` path and its observers' pids |
 | `serve.sock`, beside `serve.lock` | The socket, mode 0600. It depends only on the state dir, not on `TMPDIR` or `XDG_RUNTIME_DIR`, so every caller finds the one serve. A path over 103 bytes fails with `SERVE` (set a shorter `XDG_STATE_HOME`). A client refuses a socket served by another uid |
 | `restart.lock` | Held by the one command replacing an older serve, so commands that find it at once restart it only once |

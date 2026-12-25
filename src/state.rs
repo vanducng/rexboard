@@ -49,11 +49,28 @@ impl Paths {
     }
 
     pub fn create(&self) -> Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
+        create_dir(&self.dir)
             .map_err(|err| Error::serve(format!("could not create {}: {err}", self.dir.display())))
+    }
+
+    /// Brings what an older rexboard left with looser modes down to the documented ones.
+    pub fn tighten(&self) {
+        tighten(&self.dir);
+        let transitions = self.transitions();
+        for file in [
+            &self.log(),
+            &transitions,
+            &transitions.with_extension("jsonl.1"),
+        ] {
+            tighten(file);
+        }
+        let usage = self.dir.join("usage");
+        if fs::symlink_metadata(&usage).is_ok_and(|m| m.is_dir()) {
+            tighten(&usage);
+            for entry in fs::read_dir(&usage).into_iter().flatten().flatten() {
+                tighten(&entry.path());
+            }
+        }
     }
 
     pub fn state(&self) -> PathBuf {
@@ -90,6 +107,30 @@ impl Paths {
     /// The board's own settings on this machine, such as whether the turn card is hidden.
     pub fn tui(&self) -> PathBuf {
         self.dir.join("tui.json")
+    }
+}
+
+/// Creates the state folder, or a folder in it, for this user only.
+pub(crate) fn create_dir(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+fn tighten(path: &Path) {
+    let done = fs::symlink_metadata(path).and_then(|meta| {
+        let mode = meta.permissions().mode() & 0o7777;
+        let kept = mode & if meta.is_dir() { 0o700 } else { 0o600 };
+        if meta.is_symlink() || kept == mode {
+            return Ok(());
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(kept))
+    });
+    if let Err(err) = done
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("serve: could not set the mode of {}: {err}", path.display());
     }
 }
 
@@ -267,7 +308,11 @@ pub fn append(path: &Path, transitions: &[Transition]) -> Result<()> {
     if transitions.is_empty() {
         return Ok(());
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
     let mut text = String::new();
     for transition in transitions {
         text.push_str(&serde_json::to_string(transition).map_err(std::io::Error::other)?);
