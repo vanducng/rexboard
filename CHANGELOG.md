@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.39.0](https://github.com/vanducng/rexboard/compare/v0.38.0...v0.39.0) (2026-12-25)
+
+
+### Features
+
+* **jump:** jump to panes on a host reached without Tailscale ([#211](https://github.com/vanducng/rexboard/issues/211)) ([6839fae](https://github.com/vanducng/rexboard/commit/6839fae12ca3c2d6221930f545f496ce7e1740a2))
+* **serve:** date the lines in serve.log and say when a serve crashed ([#206](https://github.com/vanducng/rexboard/issues/206)) ([d9f14ab](https://github.com/vanducng/rexboard/commit/d9f14abd8198489b2845b8694e0f96ceb7fe82f8))
+
 ## [0.38.0](https://github.com/vanducng/rexboard/compare/v0.37.2...v0.38.0) (2026-12-25)
 
 
