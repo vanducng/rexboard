@@ -2717,6 +2717,28 @@ fn next_cycles_needs_you_in_order_and_wraps() {
     );
 }
 
+#[test]
+fn the_first_answer_after_a_restart_waits_for_the_board_rather_than_calling_it_empty() {
+    let serve = needing();
+    serve.cmd().args(["serve", "--stop"]).assert().success();
+    assert_eq!(
+        serve.next(&[], None),
+        OLD,
+        "the serve this command starts answers from mini's first snapshot, not an empty board"
+    );
+    serve.cmd().args(["serve", "--stop"]).assert().success();
+    serve
+        .mark(Some("block:seat-new"), &["set", "a"])
+        .success()
+        .stdout(predicate::str::contains(format!(r#""key":"{NEW}""#)));
+    serve.cmd().args(["serve", "--stop"]).assert().success();
+    serve
+        .needing_cmd()
+        .args(["--json", "seen", NEW])
+        .assert()
+        .success();
+}
+
 /// Every line in a FAKE_REX_ENV_LOG, which must exist and show no caller target.
 fn assert_no_rex_targets(env_log: &std::path::Path) {
     let lines = std::fs::read_to_string(env_log).unwrap();

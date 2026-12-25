@@ -527,10 +527,13 @@ impl Reducer {
                 rescanned = now;
                 self.rescan();
             }
-            if !self.announced && self.ready() {
-                // Subscribers that came before every host reported get rows now.
-                self.announced = true;
-                self.subscribers.owe_all();
+            if self.ready() {
+                if !self.announced {
+                    // Subscribers that came before every host reported get rows now.
+                    self.announced = true;
+                    self.subscribers.owe_all();
+                }
+                // Also after the announce: a host rescan finds puts the board back to starting.
                 for (request, reply) in std::mem::take(&mut self.waiting) {
                     self.request(request, reply);
                 }
@@ -1063,7 +1066,15 @@ impl Reducer {
 
     fn request(&mut self, request: Request, reply: SyncSender<String>) {
         let line = match request {
-            Request::Rows | Request::Back if !self.ready() => {
+            // Read the board before its first snapshot and a pane that exists is NOT_FOUND.
+            Request::Rows
+            | Request::Back
+            | Request::Letter { .. }
+            | Request::Seen { .. }
+            | Request::Next { .. }
+            | Request::Favorite { .. }
+                if !self.ready() =>
+            {
                 self.waiting.push((request, reply));
                 return;
             }
