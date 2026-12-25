@@ -303,6 +303,8 @@ struct Reducer {
     started: Instant,
     announced: bool,
     rows_cache: Option<String>,
+    /// `frame()` as subscribers last got it.
+    framed: Value,
     suspects: BTreeSet<(String, String)>,
     /// The keys the last two jumps went to, older first, kept in state.json.
     jumps: Vec<String>,
@@ -449,6 +451,7 @@ impl Reducer {
             started: Instant::now(),
             announced: false,
             rows_cache: None,
+            framed: Value::Null,
             suspects: BTreeSet::new(),
             jumps: saved.jumps,
             numbering: Vec::new(),
@@ -489,11 +492,14 @@ impl Reducer {
             let now = Instant::now();
             if self.rows_due.is_some_and(|due| now >= due) {
                 self.rows_due = None;
+                self.extensions
+                    .set_rows(&self.board.rows(chrono::Utc::now()));
                 self.subscribers.owe_all();
             }
             if self.subscribers.owed() {
                 // Serialized once per change, not on every pass while a reader is owed rows.
                 if self.rows_cache.is_none() {
+                    self.framed = self.frame();
                     self.rows_cache = Some(self.rows_line().to_string());
                 }
                 let line = self.rows_cache.as_deref().unwrap_or_default();
@@ -513,6 +519,7 @@ impl Reducer {
                     self.suspects = suspects;
                     self.rows_changed();
                 }
+                self.check_frame();
                 let line = json!({ "v": VERSION, "heartbeat": true }).to_string();
                 self.subscribers.heartbeat(&line);
                 *self
@@ -638,7 +645,11 @@ impl Reducer {
     }
 
     fn host_event(&mut self, host: &str, event: &HostEvent, paths: &Paths) {
-        self.rows_cache = None;
+        // A title worth sending clears it in rows_changed; a spinner's frame must not, or a reader
+        // that stalled has every row built again for each one.
+        if !matches!(event, HostEvent::Event(Event::Title { .. }, _)) {
+            self.rows_cache = None;
+        }
         if !self.hosts.contains_key(host) || self.hosts[host] == "stopped" {
             return;
         }
@@ -1123,8 +1134,6 @@ impl Reducer {
 
     fn rows_changed(&mut self) {
         self.rows_cache = None;
-        self.extensions
-            .set_rows(&self.board.rows(chrono::Utc::now()));
         let now = Instant::now();
         self.rows_due.get_or_insert(now + DEBOUNCE);
         self.save_due.get_or_insert(now + SAVE_EVERY);
@@ -1168,6 +1177,36 @@ impl Reducer {
                 row: row.key,
             })
             .collect()
+    }
+
+    /// What a rows line says around its rows: the hosts and the extensions. A run's time and
+    /// length are left out, since they change with every run.
+    fn frame(&mut self) -> Value {
+        let ran: BTreeMap<_, _> = (self.extensions.states.iter())
+            .map(|(name, run)| (name, (run.ok, &run.error)))
+            .collect();
+        let ran = json!(ran);
+        json!([
+            self.hosts,
+            self.host_errors,
+            self.also_named(),
+            ran,
+            self.extensions.fields(),
+            self.extensions.actions(),
+        ])
+    }
+
+    /// Sends the rows when only what is around them changed, such as a host with no panes that
+    /// went down: no row says so.
+    fn check_frame(&mut self) {
+        if !self.announced {
+            return;
+        }
+        let frame = self.frame();
+        if frame != self.framed {
+            self.framed = frame;
+            self.rows_changed();
+        }
     }
 
     fn rows_line(&mut self) -> Value {
@@ -1491,6 +1530,142 @@ mod tests {
         assert!(
             answers.try_recv().is_ok(),
             "numbers does not read the board"
+        );
+    }
+
+    #[test]
+    fn a_spinners_frame_leaves_the_rows_built_for_a_stalled_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            socket: dir.path().join("serve.sock"),
+            dir: dir.path().to_owned(),
+        };
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+        reducer.hosts.insert("mini".into(), "up");
+        let send = |reducer: &mut Reducer, line: Value| {
+            let (event, raw) = crate::event::parse(&line.to_string(), "test").unwrap();
+            reducer.host_event("mini", &HostEvent::Event(event, raw), &paths);
+        };
+        let title = |title: &str| {
+            json!({ "v": 1, "type": "title", "session_id": "session:api",
+                "block_id": "block:seat", "title": title })
+        };
+        let snapshot = json!({ "v": 1, "type": "snapshot", "sessions": [{
+            "session_id": "session:api", "label": "api", "windows": [{
+                "window_id": "window:api", "label": "main", "blocks": [{
+                    "block_id": "block:seat", "label": "seat-a", "title": "⠋ seat-a",
+                    "process": {}, "records": [] }] }] }] });
+        send(&mut reducer, snapshot);
+
+        reducer.rows_due = None;
+        reducer.rows_cache = Some("rows".into());
+        send(&mut reducer, title("⠙ seat-a"));
+        assert_eq!(reducer.rows_cache.as_deref(), Some("rows"), "not rebuilt");
+        assert!(reducer.rows_due.is_none(), "and nothing to send");
+
+        send(&mut reducer, title("✳ seat-a"));
+        assert!(reducer.rows_cache.is_none(), "idle now: built again");
+        assert!(reducer.rows_due.is_some(), "and sent");
+    }
+
+    #[test]
+    fn a_change_of_a_host_or_an_extension_without_rows_is_sent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            socket: dir.path().join("serve.sock"),
+            dir: dir.path().to_owned(),
+        };
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let mut reducer = Reducer::new(state::Saved::default(), tx);
+        let seat = json!([{ "session_id": "session:api", "label": "api", "windows": [{
+            "window_id": "window:api", "label": "main", "blocks": [{
+                "block_id": "block:seat", "label": "seat-a", "title": "⠋ seat-a",
+                "process": {}, "records": [] }] }] }]);
+        let line = |line: Value| {
+            let (event, raw) = crate::event::parse(&line.to_string(), "test").unwrap();
+            HostEvent::Event(event, raw)
+        };
+        for (host, sessions) in [("studio", seat), ("mini", json!([]))] {
+            reducer.hosts.insert(host.into(), "starting");
+            let snapshot = json!({ "v": 1, "type": "snapshot", "sessions": sessions });
+            reducer.host_event(host, &line(snapshot), &paths);
+        }
+        reducer.drain_ready();
+        // Each step, then a second of spinner frames on the host that has panes.
+        let mut sent = |step: &dyn Fn(&mut Reducer)| {
+            reducer.check_frame();
+            reducer.rows_due = None;
+            step(&mut reducer);
+            for frame in ["⠙ seat-a", "⠹ seat-a"] {
+                let title = json!({ "v": 1, "type": "title", "session_id": "session:api",
+                    "block_id": "block:seat", "title": frame });
+                reducer.host_event("studio", &line(title), &paths);
+            }
+            reducer.check_frame();
+            reducer.rows_due.is_some()
+        };
+        let down = |reason: &str| HostEvent::Down {
+            reason: reason.into(),
+            retry_in: Duration::from_secs(1),
+        };
+        assert!(!sent(&|_| {}), "frames alone");
+        assert!(
+            sent(&|r| r.host_event("mini", &down("gone"), &paths)),
+            "down"
+        );
+        assert!(
+            !sent(&|r| r.host_event("mini", &down("gone"), &paths)),
+            "the same again"
+        );
+        assert!(
+            sent(&|r| r.host_event("mini", &down("timed out"), &paths)),
+            "another reason"
+        );
+        assert!(sent(&|r| {
+            r.hosts.insert("mbp".into(), "starting");
+        }));
+        assert!(sent(&|r| {
+            r.hosts.remove("mbp");
+        }));
+        // A second name of mini's server: hidden, so what happens to it changes no row.
+        let snapshot = json!({ "v": 1, "type": "snapshot", "server": "one", "sessions": [] });
+        assert!(sent(&|r| {
+            r.hosts.insert("mini-b".into(), "starting");
+            for host in ["mini", "mini-b"] {
+                r.host_event(host, &line(snapshot.clone()), &paths);
+            }
+            assert_eq!(r.servers.shown_as("mini-b"), Some("mini"));
+        }));
+        assert!(
+            sent(&|r| r.host_event("mini-b", &down("gone"), &paths)),
+            "a hidden name went down"
+        );
+        assert!(
+            !sent(&|r| r.host_event("mini-b", &down("gone"), &paths)),
+            "the same again"
+        );
+        assert!(
+            sent(&|r| r.servers.reached("studio", Some("one"))),
+            "one more name for that server"
+        );
+        let ran = |ms| crate::extension::runner::RunState {
+            ok: true,
+            error: None,
+            at: String::new(),
+            ms,
+        };
+        assert!(sent(&|r| {
+            r.extensions.states.insert("fake".into(), ran(1));
+        }));
+        assert!(!sent(&|r| {
+            r.extensions.states.insert("fake".into(), ran(2));
+        }));
+        assert!(
+            sent(&|r| {
+                r.extensions.states.remove("fake");
+            }),
+            "disabled"
         );
     }
 

@@ -1402,6 +1402,60 @@ fn serve_restarts_a_host_that_sends_a_bad_record() {
 }
 
 #[test]
+fn a_subscriber_hears_that_a_host_without_panes_went_down() {
+    use std::io::{BufRead, Write};
+    let serve = Serve::new();
+    let empty = serve.dir.path().join("observer-empty.ndjson");
+    std::fs::write(
+        &empty,
+        "{\"v\":1,\"type\":\"snapshot\",\"rex_version\":\"0.0.1-test\",\"sessions\":[]}\n",
+    )
+    .unwrap();
+    let mut ls = serve.cmd();
+    ls.env("FAKE_REX_OBSERVER_mini", &empty);
+    ls.args(["ls", "--json"]).assert().success();
+
+    let mut stream = std::os::unix::net::UnixStream::connect(serve.socket()).unwrap();
+    stream.write_all(b"{\"cmd\":\"subscribe\"}\n").unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut lines = std::io::BufReader::new(stream).lines();
+    let mut hears = |state: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let line: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if line["hosts"]["mini"] == state {
+                return;
+            }
+        }
+        panic!("mini was never sent as {state}");
+    };
+    hears("up");
+    let recorded = || {
+        let record = std::fs::read_to_string(serve.file("serve.lock")).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+        i32::try_from(record["children"][1].as_i64()?).ok()
+    };
+    // serve records its observers once a second.
+    let observer_after = |old: i32| {
+        let found = std::cell::Cell::new(old);
+        eventually("mini's observer in serve.lock", || {
+            found.set(recorded().unwrap_or(old));
+            found.get() != old
+        });
+        found.get()
+    };
+    let first = observer_after(0);
+    unsafe { libc::kill(-first, libc::SIGTERM) };
+    // Down for 2 s the second time, longer than the second between two checks.
+    unsafe { libc::kill(-observer_after(first), libc::SIGTERM) };
+    hears("down");
+    hears("up");
+}
+
+#[test]
 fn serve_sweep_skips_a_pid_that_is_not_its_observer() {
     let serve = Serve::new();
     let mut bystander = std::process::Command::new("sleep")

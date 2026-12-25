@@ -397,7 +397,7 @@ impl Board {
     /// Rows in board order at `now`: by group, then longest in state first.
     pub fn rows(&self, now: DateTime<Utc>) -> Vec<Row> {
         let mut entries: Vec<&Entry> = self.rows.values().collect();
-        entries.sort_by_key(|e| (e.group(now), urgency(e, now), e.since));
+        entries.sort_by_cached_key(|e| (e.group(now), urgency(e, now), e.since));
         entries.into_iter().map(|entry| entry.row(now)).collect()
     }
 
@@ -524,6 +524,8 @@ impl Board {
         Ok(key)
     }
 
+    /// Edits a row and returns it if there is something to announce; a frame of the spinner in its
+    /// title is kept, but several come each second from every working agent.
     fn change(
         &mut self,
         host: &str,
@@ -570,10 +572,11 @@ impl Board {
         } else {
             entry.report = Report::or_newer(entry.report, &pane);
         }
+        let unnoticed = !entry.stale && entry.pane.only_spun(&pane);
         entry.pane = pane;
         entry.stale = false;
         self.rows.insert(key.clone(), entry);
-        vec![key]
+        if unnoticed { Vec::new() } else { vec![key] }
     }
 
     /// An extension's latest answer: its fields and its mark replace the ones it gave before, and its status,
@@ -1220,6 +1223,87 @@ mod tests {
             !row(&restarted(&board, json!([third])), SEAT).seen,
             "and the next result is compared"
         );
+    }
+
+    fn titled(title: &str) -> HostEvent {
+        line(
+            &json!({ "v": 1, "type": "title", "session_id": "session:api", "block_id": SEAT,
+                "title": title })
+            .to_string(),
+        )
+    }
+
+    /// A board with the seat's title and records, as its host's snapshot gave them.
+    fn showing(title: &str, records: Value) -> Board {
+        let mut board = Board::default();
+        let blocks = json!([{ "block_id": SEAT, "label": "seat-a", "title": title, "process": {},
+            "records": records }]);
+        board.apply("mini", &snapshot(blocks), at(0)).unwrap();
+        board
+    }
+
+    #[test]
+    fn a_frame_of_the_spinner_is_kept_and_not_announced() {
+        for records in [
+            json!([report("working", Some("Reading files"), FIRST)]),
+            json!([]),
+        ] {
+            let mut board = showing("⠋ seat-a", records);
+            let before = row(&board, SEAT);
+            for frame in ["⠙ seat-a", "◐ seat-a", "◑ seat-a", "⠹ seat-a"] {
+                let changed = board.apply("mini", &titled(frame), at(5)).unwrap();
+                assert!(changed.is_empty(), "{frame}");
+            }
+            let mut after = row(&board, SEAT);
+            assert_eq!(after.pane.title, "⠹ seat-a", "ls has the last frame");
+            after.pane.title = before.pane.title.clone();
+            assert_eq!(after, before, "and nothing else moved");
+        }
+    }
+
+    #[test]
+    fn every_title_that_says_something_is_announced() {
+        let working = json!([report("working", Some("Reading files"), FIRST)]);
+        for (from, to) in [
+            ("⠋ seat-a", "✳ seat-a"),
+            ("✳ seat-a", "⠋ seat-a"),
+            ("⠋ seat-a", "⠋ seat-b"),
+            ("⠋ seat-a", "⠙ seat-b"),
+            ("⠋ seat-a", "seat-a"),
+            ("seat-a", "⠋ seat-a"),
+            ("● seat-a", "✖ seat-a"),
+        ] {
+            let mut board = showing(from, working.clone());
+            let changed = board.apply("mini", &titled(to), at(5)).unwrap();
+            assert_eq!(changed.len(), 1, "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn a_pane_known_by_its_title_goes_to_working_and_back() {
+        let mut board = showing("✳ seat-a", json!([]));
+        for (secs, title, state) in [(5, "⠋ seat-a", "working"), (9, "✳ seat-a", "idle")] {
+            let changed = board.apply("mini", &titled(title), at(secs)).unwrap();
+            assert_eq!(changed.len(), 1, "{title}");
+            let row = row(&board, SEAT);
+            assert_eq!(
+                (row.pane.state.as_str(), row.since),
+                (state, stamp(at(secs)))
+            );
+        }
+        assert_eq!(board.take_transitions().len(), 2);
+    }
+
+    #[test]
+    fn a_frame_that_brings_a_stale_row_back_is_announced() {
+        let mut board = showing(
+            "⠋ seat-a",
+            json!([report("working", Some("Reading files"), FIRST)]),
+        );
+        board.mark_stale("mini");
+        let changed = board.apply("mini", &titled("⠙ seat-a"), at(5)).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(!row(&board, SEAT).stale);
     }
 
     #[test]

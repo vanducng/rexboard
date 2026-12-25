@@ -1,5 +1,6 @@
 -- Runs src/lua/send.lua against a stand-in for Rex's Lua API, for one pane in front.
 -- Usage: lua send-harness.lua <src/lua dir> <front> <title seen> [old|new [fail]]
+-- HELD_TITLE is the title the board holds, "seat-a" when unset.
 -- <front> is "tmux", "wrapper" (OpenRig's /bin/sh -c wrapper around an attached tmux client, pid
 -- 310) or "shell". The server is "old" (the default) or "new", which offers the `input` method;
 -- with "fail" that method refuses. Prints "sent <calls> | screen=<what the re-read asked for>"
@@ -27,7 +28,7 @@ rex = {
     expect = {
       state = "idle",
       fingerprint = "\n❯ \n",
-      title = "seat-a",
+      title = os.getenv("HELD_TITLE") or "seat-a",
     },
   },
   call = function(method)

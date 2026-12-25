@@ -80,7 +80,7 @@ Every `every` seconds, serve runs the adapter in its directory and writes one re
 ```
 
 - `settings` is `[extensions.settings.NAME]` from config.toml, untouched, or `{}`.
-- `rows` holds every pane serve has, plain shells too. The names match `rexboard ls --json`. `process` and `harness` may be `null`. A pane with no status record has `state` `unknown` and `source` `inferred`, or the state and `source` (the extension's name) of a fallback status given before.
+- `rows` holds every pane serve has, plain shells too. The names match `rexboard ls --json`. The spinner at the start of a working pane's `title` can be an older frame than the pane shows, so do not read time or progress from it. `process` and `harness` may be `null`. A pane with no status record has `state` `unknown` and `source` `inferred`, or the state and `source` (the extension's name) of a fallback status given before.
 - The adapter is not run until serve has rows.
 
 ## The response

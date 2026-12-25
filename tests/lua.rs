@@ -63,8 +63,14 @@ fn answer(front: &str, title: &str) -> String {
 
 /// `server` is `["new"]` or `["new", "fail"]` for a server that has the `input` method.
 fn answer_on(front: &str, title: &str, server: &[&str]) -> String {
+    answer_held("seat-a", front, title, server)
+}
+
+/// `held` is the seat's title as the board last had it.
+fn answer_held(held: &str, front: &str, title: &str, server: &[&str]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Command::new(lua())
+        .env("HELD_TITLE", held)
         .arg(root.join("tests/fixtures/send-harness.lua"))
         .args([root.join("src/lua").to_str().unwrap(), front, title])
         .args(server)
@@ -101,6 +107,44 @@ fn answer_goes_to_a_tmux_client_and_never_to_a_wrapper_or_a_shell() {
     );
     assert_eq!(
         answer("shell", "seat-a"),
+        "refused not_harness zsh",
+        "a shell in front is never answered"
+    );
+}
+
+#[test]
+fn an_answer_takes_another_frame_of_the_seats_spinner_and_no_other_title() {
+    let sent = "sent block.event,block.event | screen=true";
+    let refused = "refused not_harness tmux";
+    for (held, live, want) in [
+        ("⠋ seat-a", "⠋ seat-a", sent),
+        ("⠋ seat-a", "⠙ seat-a", sent),
+        ("⠋ seat-a", "\u{2800} seat-a", sent),
+        ("⠋ seat-a", "\u{28ff} seat-a", sent),
+        ("◐ seat-a", "◑ seat-a", sent),
+        ("⠋ seat-a", "⠋ seat-b", refused),
+        ("⠋ seat-a", "⠙ seat-a2", refused),
+        ("⠋ seat-a", "✳ seat-a", refused),
+        ("✳ seat-a", "⠋ seat-a", refused),
+        ("⠋ seat-a", "seat-a", refused),
+        ("seat-a", "⠋ seat-a", refused),
+        ("⠋ seat-a", "✖ seat-a", refused),
+        ("● seat-a", "✖ seat-a", refused),
+        ("● seat-a", "○ seat-a", refused),
+        ("⠋ seat-a", "\u{27ff} seat-a", refused),
+        ("⠋ seat-a", "\u{2900} seat-a", refused),
+        ("◐ seat-a", "◒ seat-a", refused),
+        ("⠋", "⠙", refused),
+        ("⠋ seat-a", "", refused),
+    ] {
+        assert_eq!(
+            answer_held(held, "tmux", live, &[]),
+            want,
+            "the board holds {held:?} and the pane shows {live:?}"
+        );
+    }
+    assert_eq!(
+        answer_held("⠋ seat-a", "shell", "⠙ seat-a", &[]),
         "refused not_harness zsh",
         "a shell in front is never answered"
     );
