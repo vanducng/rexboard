@@ -151,27 +151,22 @@ fn tell(app: &str, name: Option<&str>, event: &Value) {
         }
         return;
     };
-    let Some(tty) = tmux(&["display-message", "-p", "-t", &pane, "#{pane_tty}"]) else {
+    let pairs = pairs();
+    let mut options = vec![(
+        "@rex_status",
+        (status.state != "clear").then_some(pairs.as_str()),
+    )];
+    if let Some(ask) = &ask_record {
+        options.push(("@rex_ask", (!clear_ask).then_some(ask.as_str())));
+    }
+    let Some(tty) = set_options(&pane, &options) else {
         return log(name, Some(&pane), "skipped: tmux gave no tty");
     };
-    let pairs = pairs();
     let sequences: String = std::iter::once(&pairs)
         .chain(&extra)
         .map(|p| wrap(p))
         .collect();
     let written = write(&tty, &sequences);
-    if let Some(ask) = ask_record {
-        if clear_ask {
-            tmux(&["set-option", "-p", "-u", "-t", &pane, "@rex_ask"]);
-        } else {
-            tmux(&["set-option", "-p", "-t", &pane, "@rex_ask", &ask]);
-        }
-    }
-    if status.state == "clear" {
-        tmux(&["set-option", "-p", "-u", "-t", &pane, "@rex_status"]);
-    } else {
-        tmux(&["set-option", "-p", "-t", &pane, "@rex_status", &pairs]);
-    }
     let said = if written {
         format!("wrote {}", status.state)
     } else {
@@ -223,12 +218,8 @@ pub fn report_usage(app: &str, usage: &Usage) -> bool {
 /// it goes nowhere. Whether it reached the tty.
 fn send_usage(pairs: &str) -> bool {
     if let Some(pane) = seat_pane() {
-        let Some(tty) = tmux(&["display-message", "-p", "-t", &pane, "#{pane_tty}"]) else {
-            return false;
-        };
-        let delivered = write(&tty, &wrap(pairs));
-        tmux(&["set-option", "-p", "-t", &pane, "@rex_usage", pairs]);
-        delivered
+        set_options(&pane, &[("@rex_usage", Some(pairs))])
+            .is_some_and(|tty| write(&tty, &wrap(pairs)))
     } else if env("REX_BLOCK").is_some()
         && let Some((_, tty)) = agent_tty()
     {
@@ -335,16 +326,33 @@ fn is_agent<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
     }
 }
 
+const TMUX: [&str; 3] = ["tmux", "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"];
+
 pub(super) fn tmux(args: &[&str]) -> Option<String> {
-    output(
-        &["tmux", "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"],
-        args,
-    )
+    output(&TMUX, args)
+}
+
+/// tmux ends a sequence at the first failed command: the tty is asked first and kept regardless.
+fn set_options(pane: &str, options: &[(&str, Option<&str>)]) -> Option<String> {
+    let mut args = vec!["display-message", "-p", "-t", pane, "#{pane_tty}"];
+    for &(name, value) in options {
+        match value {
+            Some(value) => args.extend([";", "set-option", "-p", "-t", pane, name, value]),
+            None => args.extend([";", "set-option", "-p", "-u", "-t", pane, name]),
+        }
+    }
+    let (done, out) = run_first(&TMUX, &args)?;
+    let tty = out.lines().next().unwrap_or_default();
+    (done || !tty.is_empty()).then(|| tty.to_owned())
 }
 
 /// The first of `exes` that starts, its output without the final newline if it succeeds within
 /// two seconds, as a hook must not hang its agent.
 fn output(exes: &[&str], args: &[&str]) -> Option<String> {
+    run_first(exes, args).and_then(|(done, out)| done.then_some(out))
+}
+
+fn run_first(exes: &[&str], args: &[&str]) -> Option<(bool, String)> {
     for exe in exes {
         let Ok(mut child) = Command::new(exe)
             .args(args)
@@ -380,9 +388,8 @@ fn output(exes: &[&str], args: &[&str]) -> Option<String> {
         // Its own child can hold the pipe open after it exits, so the read shares the limit.
         let left = limit.saturating_sub(started.elapsed());
         let out = read.recv_timeout(left).ok()?.ok()?;
-        return status
-            .success()
-            .then(|| out.strip_suffix('\n').unwrap_or(&out).to_owned());
+        let out = out.strip_suffix('\n').unwrap_or(&out).to_owned();
+        return Some((status.success(), out));
     }
     None
 }
