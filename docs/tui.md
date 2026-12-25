@@ -92,7 +92,7 @@ Long labels are cut to fit: a session, window or block label to 24 columns with 
 The rows turn dim and the top bar says `serve stopped · R reconnects`. The board then does the rest by itself:
 
 - **It joins a serve that runs.** It looks twice a second, so when any command starts serve the rows are live again at once.
-- **It starts serve again after a crash,** such as when the system kills serve because memory ran out. The first try comes after a second. If serve keeps dying or cannot start, each wait is twice the last, up to five minutes. Once a serve has given rows for a minute, the next crash counts as the first again. With several boards open, one of them starts serve and the others join it.
+- **It starts serve again after a crash,** such as when the system kills serve because memory ran out. The first try comes after a second. If serve keeps dying or cannot start, each wait is twice the last, up to five minutes. Once a serve has given rows for a minute, the next crash counts as the first again. With several boards open, one of them starts serve and the others join it. A `serve --stop` at that moment still wins.
 - **It leaves a stopped serve down.** After `rexboard serve --stop` or `rexboard upgrade`, the board only joins.
 
 `R` does not wait: it connects at once, and starts serve when none runs, also after a stop. Only `R` and commands [replace an older or stuck serve](cli.md#upgrades-take-effect-by-themselves); the board never does so by itself. When a serve refuses the board, such as one that speaks another protocol version, the footer says why and the board asks again after the same growing wait. A board whose own binary is gone, as after an upgrade on Linux, cannot start serve: it says so once and goes on looking for one to join.

@@ -21,6 +21,10 @@ use crate::{interrupted, output, rex, serve, stop_on_signals};
 const START_WITHIN: Duration = Duration::from_secs(2);
 /// Far longer than one restart or heal takes, so only a stuck one runs into it.
 const TURN_WITHIN: Duration = Duration::from_secs(30);
+/// How long a board keeps the turn for a serve it started, which takes the lock within moments.
+const START_HOLD: Duration = Duration::from_secs(2);
+/// How long a stop waits for the turn, which is longer than a board keeps it.
+const STOP_TURN: Duration = Duration::from_secs(3);
 /// How long a held lock may still name the last holder's dead pid, or none, before it counts
 /// as stuck.
 const RECORD_WITHIN: Duration = Duration::from_millis(500);
@@ -150,7 +154,7 @@ pub fn connect_or_start(paths: &Paths) -> Result<UnixStream> {
     // serve may close as it stops; wait_gone is what proves it stopped.
     let _ = send(&mut old_serve, &json!({ "cmd": "stop" }));
     let _ = read(&mut BufReader::new(&old_serve), &mut String::new());
-    wait_gone(paths, pid)?;
+    wait_gone(paths, pid, Then::Restart)?;
     let stream = reach(paths, Some(&turn))?;
     notice(
         paths,
@@ -227,7 +231,7 @@ fn heal(paths: &Paths, pid: i32, turn: Option<&Lock>) -> Result<()> {
         return Err(refusal(paths, Some(pid)));
     }
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    wait_gone(paths, Some(pid))?;
+    wait_gone(paths, Some(pid), Then::Restart)?;
     start(paths)?;
     notice(
         paths,
@@ -601,16 +605,29 @@ fn follow(mut stream: UnixStream, mut each: impl FnMut(Option<Rows>) -> bool) ->
 /// Starts serve if the last one died without stopping; false when it did not. A serve that stops
 /// removes its socket before it lets the lock go, so the lock is read first: the other way round,
 /// a stop in between would read as a crash.
-pub fn restart_crashed() -> Result<bool> {
+///
+/// It has the turn from that check until the new serve has the lock, so a stop never finds
+/// nothing to stop while serve is on its way, and one board starts it, not each. Without the
+/// turn it starts nothing. `wanted` is whether the board still waits for this.
+pub fn restart_crashed(wanted: impl Fn() -> bool) -> Result<bool> {
     let paths = Paths::find()?;
+    let Some(_turn) = Lock::wait(&paths.restart(), Duration::ZERO)? else {
+        return Ok(false);
+    };
     if Lock::held(&paths.lock()) || !left_socket(&paths) {
         return Ok(false);
     }
-    start(&paths)?;
+    let pid = i32::try_from(start(&paths)?).unwrap_or_default();
     notice(
         &paths,
         "serve died without stopping; a board started it again",
     );
+    let deadline = Instant::now() + START_HOLD;
+    // Its pid too: for a moment a serve has the lock and the record still names the last one.
+    let has_lock = || Lock::held(&paths.lock()) && recorded_pid(&paths) == Some(pid);
+    while !has_lock() && alive(pid) && wanted() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     Ok(true)
 }
 
@@ -765,6 +782,8 @@ pub fn stop_serve(json: bool) -> Result<()> {
 
 /// Stops the serve on `paths`, and lets no open board start it again; false when none was running.
 pub(crate) fn stop(paths: &Paths) -> Result<bool> {
+    // A board may be starting serve right now. Without the turn in time it stops what it finds.
+    let _turn = Lock::wait(&paths.restart(), STOP_TURN).ok().flatten();
     let stopped = stop_running(paths)?;
     forget_crash(paths);
     Ok(stopped)
@@ -793,12 +812,19 @@ fn stop_running(paths: &Paths) -> Result<bool> {
         }
         None => return Ok(false),
     };
-    wait_gone(paths, pid)?;
+    wait_gone(paths, pid, Then::StayDown)?;
     Ok(true)
 }
 
+/// What follows once serve is gone, and so what to run when it will not go.
+#[derive(Clone, Copy)]
+enum Then {
+    Restart,
+    StayDown,
+}
+
 /// Waits up to 5s for `pid` to exit, or with no pid for nothing to answer on the socket.
-fn wait_gone(paths: &Paths, pid: Option<i32>) -> Result<()> {
+fn wait_gone(paths: &Paths, pid: Option<i32>, then: Then) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let running = || match pid {
         Some(pid) => alive(pid),
@@ -812,13 +838,19 @@ fn wait_gone(paths: &Paths, pid: Option<i32>) -> Result<()> {
                     paths.log().display()
                 )));
             };
-            let kill = format!("kill -9 {pid}");
+            let steps = match then {
+                Then::Restart => vec![format!("kill -9 {pid}"), "rexboard ls".to_owned()],
+                // One line, as a terminal shows one step. A killed serve looks crashed, and an
+                // open board would start it again.
+                Then::StayDown => vec![format!("kill -9 {pid} && rexboard serve --stop")],
+            };
+            let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
             return Err(Error::serve_with(
                 format!(
                     "serve (pid {pid}) did not exit within 5s; see {}",
                     paths.log().display()
                 ),
-                &[kill.as_str(), "rexboard ls"],
+                &steps,
             ));
         }
         thread::sleep(Duration::from_millis(20));
@@ -905,6 +937,20 @@ mod tests {
         let _serve = Lock::take(&paths.lock()).unwrap().expect("free");
         forget_crash(&paths);
         assert!(left_socket(&paths));
+    }
+
+    #[test]
+    fn a_stop_that_fails_names_the_kill_and_the_stop_again_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stays = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i32::try_from(stays.id()).unwrap();
+        let err = wait_gone(&paths(dir.path()), Some(pid), Then::StayDown).unwrap_err();
+        let _ = stays.kill();
+        let _ = stays.wait();
+        assert_eq!(
+            err.next_steps(),
+            [format!("kill -9 {pid} && rexboard serve --stop")]
+        );
     }
 
     #[test]

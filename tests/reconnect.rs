@@ -126,6 +126,16 @@ impl Place {
         eventually("serve to be gone", || !self.held() || self.pid() != pid);
     }
 
+    /// Holds restart.lock, as a board does while it starts serve, or a command while it stops or
+    /// replaces one.
+    fn turn(&self) -> File {
+        let mut open = File::options();
+        let open = open.write(true).create(true).truncate(false);
+        let file = open.open(self.file("restart.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
     fn no_start_for(&self, time: Duration, starts: usize) {
         let until = Instant::now() + time;
         while Instant::now() < until {
@@ -429,6 +439,89 @@ fn a_board_leaves_serve_down_when_it_is_stopped_after_a_crash() {
     place.no_start_for(PAST_THE_FIRST_START, starts);
 }
 
+/// The stop lands after a board found the crash and before the serve it starts has the lock.
+#[test]
+fn a_stop_waits_for_a_board_that_is_starting_serve_and_stops_that_serve() {
+    let place = Place::new();
+    drop(Board::open(&place));
+    place.crash();
+    let turn = place.turn();
+    let mut stop = Killed(
+        place
+            .command(rexboard())
+            .args(["serve", "--stop"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    // Not a child of this test, which would have to reap it before its pid is gone.
+    place.run(&["serve"]);
+    assert!(place.held(), "serve is up");
+    assert!(stop.0.try_wait().unwrap().is_none(), "the stop waits");
+    drop(turn);
+    assert!(stop.0.wait().unwrap().success());
+    let mut said = String::new();
+    let mut out = stop.0.stdout.take().unwrap();
+    out.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "serve stopped\n");
+    assert!(!place.held());
+}
+
+#[test]
+fn a_board_starts_nothing_while_a_stop_has_the_turn() {
+    let place = Place::new();
+    let board = Board::open(&place);
+    place.seat(SECOND);
+    let turn = place.turn();
+    place.crash();
+    place.no_start_for(PAST_THE_FIRST_START, 1);
+    drop(turn);
+    board.shows(SECOND);
+}
+
+#[test]
+fn a_stop_that_never_gets_the_turn_still_stops_serve() {
+    let place = Place::new();
+    drop(Board::open(&place));
+    let _turn = place.turn();
+    let asked = Instant::now();
+    assert_eq!(place.run(&["serve", "--stop"]), "serve stopped\n");
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    assert!(!place.held());
+}
+
+/// Stops aimed at the moment a board starts serve: one that says it is done must be right.
+#[test]
+fn a_stop_at_any_moment_of_a_boards_start_leaves_serve_down() {
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            scope.spawn(move || {
+                let place = Place::new();
+                let _board = Board::open(&place);
+                for round in 0..4 {
+                    let starts = place.log().matches("died without").count();
+                    place.crash();
+                    eventually("the board to start serve", || {
+                        place.log().matches("died without").count() > starts
+                            || place.pid() > 0 && place.held()
+                    });
+                    std::thread::sleep(Duration::from_millis(lane * 2));
+                    let stopped = place.command(rexboard()).args(["serve", "--stop"]).output();
+                    let stopped = stopped.unwrap();
+                    assert!(stopped.status.success(), "{lane}.{round}: {stopped:?}");
+                    let until = Instant::now() + Duration::from_millis(2500);
+                    while Instant::now() < until {
+                        assert!(!place.held(), "{lane}.{round}: {stopped:?}");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    place.run(&["ls"]);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn several_boards_and_one_crash_give_one_serve() {
     let place = Place::new();
@@ -439,6 +532,12 @@ fn several_boards_and_one_crash_give_one_serve() {
         board.shows(SECOND);
     }
     place.no_start_for(PAST_THE_FIRST_START, 2);
+    assert_eq!(
+        place.log().matches("serve died without stopping").count(),
+        1,
+        "one board tried, not each: {}",
+        place.log()
+    );
 }
 
 /// It holds the lock, its record names it, and it never binds its socket: `connect_or_start`
@@ -490,9 +589,15 @@ fn a_board_whose_binary_is_gone_says_once_that_it_cannot_start_serve_and_still_j
     place.seat(SECOND);
     place.crash();
     board.shows("could not restart serve");
-    // A note stays for 3 s, and the next start is tried after 2: said again, it would still show.
-    std::thread::sleep(PAST_THE_FIRST_START);
-    assert!(!board.screen().contains("could not restart serve"));
+    let says = || board.screen().contains("could not restart serve");
+    eventually("the note to go", || !says());
+    // Starts are tried 1, 3, 7 and 15 s after the crash, and a note shows for up to 4 s. Said each
+    // time it would go before the start at 7 or the one at 15, and be back 5.5 s later at most.
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        assert!(!says(), "said again:\n{}", board.screen());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(place.starts(), 1);
     place.run(&["ls"]);
     board.shows(SECOND);

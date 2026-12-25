@@ -426,7 +426,7 @@ pub(super) fn listen(tx: &Sender<Msg>, generation: &Arc<AtomicU64>) {
                 if !retry.due(now) {
                     continue;
                 }
-                match client::restart_crashed() {
+                match client::restart_crashed(current) {
                     Ok(false) => {}
                     Ok(true) => retry.tried(now),
                     Err(err) => {
