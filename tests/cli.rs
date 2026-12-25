@@ -4032,6 +4032,14 @@ fn jump_without_a_usable_app_says_which_case() {
         unknown["message"],
         "no Rex app client named far; no Rex app is running on this machine"
     );
+    // On a remote host the app may well be open here and simply not connected to it.
+    let remote = fail(
+        r#"{"ok":false,"code":"no_client","error":"no Rex app client named far on mini","labels":[],"host":"mini"}"#,
+    );
+    assert_eq!(
+        remote["message"],
+        "no Rex app client named far on mini; no Rex app is connected to mini over a unix socket"
+    );
     let named = fail(
         r#"{"ok":false,"code":"no_client","error":"no Rex app client named far","labels":["desk"]}"#,
     );

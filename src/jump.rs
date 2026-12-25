@@ -333,7 +333,13 @@ fn check(reply: &Value, what: &str, retry: &str, waited: Option<(&str, Duration)
             }
         }
         Some("no_client") => Error::Config(if labels.is_empty() {
-            format!("{}; no Rex app is running on this machine", text("error"))
+            match reply["host"].as_str() {
+                None => format!("{}; no Rex app is running on this machine", text("error")),
+                Some(host) => format!(
+                    "{}; no Rex app is connected to {host} over a unix socket",
+                    text("error")
+                ),
+            }
         } else {
             format!(
                 "{}; the app clients are: {}",
