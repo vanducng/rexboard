@@ -855,20 +855,19 @@ mod tests {
     fn a_newer_peek_cancels_the_older_one_and_its_rex_is_killed() {
         let dir = tempfile::tempdir().unwrap();
         let rex = fake_rex(dir.path(), &json!({ "ok": true, "text": "stale" }), 5);
-        let started = std::time::Instant::now();
-        let newer = std::sync::atomic::AtomicBool::new(false);
-        let got = thread::scope(|s| {
-            s.spawn(|| {
-                thread::sleep(Duration::from_millis(200));
-                newer.store(true, Ordering::SeqCst);
-            });
-            peek(&rex, "local", "s", "b", (false, PEEK_LINES), &|| {
-                newer.load(Ordering::SeqCst)
-            })
+        // The newer peek comes once rex runs, however long this machine takes to start it.
+        let newer = std::cell::Cell::new(None);
+        let got = peek(&rex, "local", "s", "b", (false, PEEK_LINES), &|| {
+            let runs = std::fs::read_to_string(dir.path().join("pid"))
+                .is_ok_and(|pid| pid.ends_with('\n'));
+            if runs && newer.get().is_none() {
+                newer.set(Some(std::time::Instant::now()));
+            }
+            runs
         });
         assert_eq!(got, None, "nothing to apply");
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            newer.get().expect("rex ran").elapsed() < Duration::from_secs(1),
             "stopped well before the limit"
         );
         assert!(gone(dir.path()), "rex was killed");

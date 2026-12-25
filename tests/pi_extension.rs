@@ -5,6 +5,7 @@ use std::process::Command;
 /// What the extension reported for one run: pi's `ctx.mode` and `ctx.hasUI`, in `env`.
 fn reported(mode: &str, has_ui: bool, env: &[(&str, &str)]) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir().unwrap();
     let mut cmd = Command::new("node");
     cmd.arg(root.join("tests/fixtures/pi-extension-harness.mjs"))
         .arg(root.join("src/hook/pi-extension.js"))
@@ -12,6 +13,8 @@ fn reported(mode: &str, has_ui: bool, env: &[(&str, &str)]) -> Vec<String> {
         .env_remove("TMUX")
         .env_remove("REX_BLOCK")
         .env("TERM", "xterm-256color")
+        // The harness makes its folder in node's temp dir.
+        .env("TMPDIR", tmp.path())
         .envs(env.iter().copied());
     let out = cmd
         .output()

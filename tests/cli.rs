@@ -3289,6 +3289,45 @@ fn a_favorite_marks_the_pane_by_its_labels_after_the_rules_and_survives_a_restar
 }
 
 #[test]
+fn a_favorite_asked_as_serve_starts_waits_for_the_board_that_can_refuse_it() {
+    use std::io::{BufRead, Write};
+    let serve = Serve::new();
+    let snapshot = std::fs::read_to_string(mini_with_done(&serve)).unwrap();
+    // mini says nothing until this test writes to the pipe, so serve is still starting.
+    let pipe = serve.dir.path().join("mini.pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    serve
+        .cmd()
+        .env("FAKE_REX_OBSERVER_mini", &pipe)
+        .env("REXBOARD_TEST_READY_WITHIN_SECS", "600")
+        .arg("serve")
+        .assert()
+        .success();
+    let mut stream = std::os::unix::net::UnixStream::connect(serve.socket()).unwrap();
+    let request = serde_json::json!({ "cmd": "favorite", "host": "mini", "session": "web",
+        "tab": "main", "pane": "shell", "on": true });
+    writeln!(stream, "{request}").unwrap();
+    let mut reader = std::io::BufReader::new(&stream);
+    let mut reply = String::new();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    assert!(
+        reader.read_line(&mut reply).is_err(),
+        "answered before mini reported: {reply}"
+    );
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    std::fs::write(&pipe, snapshot).unwrap();
+    reader.read_line(&mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["error"]["code"], "USAGE", "{reply}");
+    assert!(!serve.file("favorites.json").exists());
+}
+
+#[test]
 fn a_pane_with_no_label_cannot_be_a_favorite() {
     let serve = Serve::new();
     local_seat(|| serve.rows(&[]));
@@ -3306,7 +3345,7 @@ fn a_pane_with_no_label_cannot_be_a_favorite() {
 #[test]
 fn boards_favoriting_at_once_each_keep_their_change() {
     let serve = Serve::new();
-    local_seat(|| serve.rows(&[]));
+    both_seats(|| serve.rows(&[]));
     std::thread::scope(|scope| {
         for (host, session, pane) in [("local", "api", "seat-a"), ("mini", "web", "seat-b")] {
             let serve = &serve;
@@ -4141,6 +4180,16 @@ fn local_seat(rows: impl Fn() -> Vec<serde_json::Value>) {
     });
 }
 
+/// `local_seat`, then mini's seat too, for a check that reads both.
+fn both_seats(rows: impl Fn() -> Vec<serde_json::Value>) {
+    local_seat(&rows);
+    eventually_within("mini's rows", 30, || {
+        rows()
+            .iter()
+            .any(|row| row["key"] == "mini/block:web-seat-b")
+    });
+}
+
 fn ext_of(rows: &[serde_json::Value], key: &str) -> serde_json::Value {
     row(rows, key)["ext"].clone()
 }
@@ -4248,6 +4297,9 @@ fn ext_status_fallback_only_reaches_unreported_rows_and_only_when_provided() {
             serde_json::from_slice::<Vec<serde_json::Value>>(&out).unwrap()
         };
         local_seat(rows);
+        eventually("mini's rows", || {
+            rows().iter().any(|row| row["key"] == "mini/block:web-done")
+        });
         if provides {
             eventually("the fallback status", || {
                 row(&rows(), SEAT)["source"] == "fake"
@@ -4528,7 +4580,7 @@ fn an_extension_marks_rows_and_serve_unions_them_with_the_config_rules() {
         ),
     );
     serve.config("[extensions]\nenabled = [\"fake\"]\n[[mark]]\nblock = \"seat-*\"\n");
-    local_seat(|| serve.rows(&[]));
+    both_seats(|| serve.rows(&[]));
     let sources = |key: &str| row(&serve.rows(&[]), key)["marked_by"].clone();
     eventually("the extension's mark", || {
         sources(SEAT) == serde_json::json!(["config", "fake"])
@@ -4564,7 +4616,7 @@ fn an_extension_alone_marks_a_row_and_false_marks_nothing() {
         ),
     );
     serve.config("[extensions]\nenabled = [\"fake\"]\n");
-    local_seat(|| serve.rows(&[]));
+    both_seats(|| serve.rows(&[]));
     eventually("the extension's mark", || {
         row(&serve.rows(&[]), SEAT)["marked"] == true
     });
