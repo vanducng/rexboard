@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::board::Row;
 use crate::cli::{LsArgs, SeenArgs, WatchArgs};
 use crate::error::{Error, Result};
-use crate::state::{Lock, Paths};
+use crate::state::{self, Lock, Paths};
 use crate::{interrupted, output, rex, serve, stop_on_signals};
 
 const START_WITHIN: Duration = Duration::from_secs(2);
@@ -30,8 +30,6 @@ const STOP_TURN: Duration = Duration::from_secs(3);
 /// How long a held lock may still name the last holder's dead pid, or none, before it counts
 /// as stuck.
 const RECORD_WITHIN: Duration = Duration::from_millis(500);
-/// serve.log is cut back to nothing past this size when a client starts serve.
-const LOG_MAX: u64 = 1024 * 1024;
 
 /// Set while the board is up, whose screen a stderr line would break; notices then go only to
 /// serve.log.
@@ -374,14 +372,10 @@ fn notice(paths: &Paths, line: &str) {
 /// Starts `rexboard serve --foreground` in its own session, with its output in serve.log.
 fn start(paths: &Paths) -> Result<u32> {
     let log_path = paths.log();
-    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = std::fs::remove_file(&log_path);
-    }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)?;
+    let log = match state::roll(&log_path, crate::log::MAX) {
+        Ok(Some(new)) => new,
+        _ => state::open_append(&log_path)?,
+    };
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["serve", "--foreground"])
         .stdin(Stdio::null())
