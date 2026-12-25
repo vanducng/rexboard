@@ -1776,7 +1776,12 @@ fn on_pty_env(
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     if !hang_up {
-        eventually("the restore sequence", || text().contains("\x1b[?1049l"));
+        // The cursor is shown by a write after the one that leaves the alternate screen.
+        eventually("the restore sequence", || {
+            let out = text();
+            out.rfind("\x1b[?1049l")
+                .is_some_and(|left| out[left..].contains("\x1b[?25h"))
+        });
     }
     Ran {
         out: text(),
@@ -4595,6 +4600,10 @@ fn an_extension_marks_rows_and_serve_unions_them_with_the_config_rules() {
         2,
         "both rows: the rule marks both"
     );
+    // The adapter's first run can be before mini's row, and only a run with it names the mark.
+    eventually("the mark that is not a boolean to be named", || {
+        serve_log(&serve).contains("mark is not a boolean")
+    });
     let log = serve_log(&serve);
     assert_eq!(
         log.matches("mark is not a boolean").count(),
