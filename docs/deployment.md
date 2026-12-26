@@ -28,7 +28,7 @@ The build and release-please share one workflow run because a tag created with `
 
 ## When a build does not finish
 
-If either build fails or is cancelled, the `release` run ends as failed and `publish` and `homebrew` are skipped. A macOS build that found no machine is cancelled after about 15 minutes, with the annotation `The job was not acquired by Runner of type hosted even after multiple attempts`.
+If either build fails or is cancelled, the `release` run ends as failed and `publish` and `homebrew` are skipped. A macOS build that found no machine is cancelled after about 15 minutes, with the annotation `The job was not acquired by Runner of type hosted even after multiple attempts` and a notice about macOS arm64 capacity.
 
 The release stays a draft, which only people with push access see, so installs and upgrades keep getting the last complete version. (A tag pushed by hand has no release at all yet.) Finish it with:
 
@@ -37,6 +37,8 @@ gh workflow run release --repo vanducng/rexboard -f tag=vX.Y.Z
 ```
 
 That builds the tag again, uploads the files, publishes the release and writes the formula. Do not publish the draft on the GitHub page: it would be public without its files.
+
+If the machine does not come again, run it again. While the release is a draft, a failed run changes nothing users see, and the next one replaces any files it left. Runs started from `main` take turns, so a second one waits for the first. Once one has published the release, cancel any still waiting: it would replace the public files with new sha256 sums.
 
 ## Rebuild assets
 
