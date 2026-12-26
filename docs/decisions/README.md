@@ -24,7 +24,7 @@ These decide between options the records do not cover.
 | [6](0006-vim-keymap-from-one-table.md) | A vim keymap from one table | Accepted |
 | [7](0007-acting-on-panes-is-guarded.md) | Acting on panes is guarded | Accepted |
 | [8](0008-one-style-system.md) | One style system | Accepted; amended |
-| [9](0009-release-and-install.md) | Release and install | Accepted |
+| [9](0009-release-and-install.md) | Release and install | Accepted; amended |
 | [10](0010-public-repo-hygiene.md) | Public-repo hygiene | Accepted |
 | [11](0011-seen-means-you-acted.md) | Seen means you acted on it | Accepted |
 | [12](0012-scope-and-non-goals.md) | Scope and non-goals | Superseded by 15 |
