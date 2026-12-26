@@ -160,11 +160,19 @@ jobs:
             echo "::notice::HOMEBREW_TAP_GITHUB_TOKEN not set, skipping the Homebrew tap publish"
             exit 0
           fi
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-          if [ "$TAG" != "$latest" ]; then
-            echo "::notice::the latest release is $latest, so the Homebrew tap is not moved to $TAG"
-            exit 0
-          fi
+          for retry in 0 1 2 3 4 5; do
+            latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+            [ "$TAG" != "$latest" ] || break
+            if [ "$(printf '%s\n' "$TAG" "$latest" | sort -V | tail -n1)" = "$latest" ]; then
+              echo "::notice::$TAG is older than the latest release $latest, so the Homebrew tap is not moved to it"
+              exit 0
+            fi
+            if [ "$retry" = 5 ]; then
+              echo "::error::$TAG is newer than $latest but is not the latest release, or it is marked as a pre-release. The Homebrew tap was not moved."
+              exit 1
+            fi
+            sleep 5
+          done
           tap="$RUNNER_TEMP/tap"
           git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/vanducng/homebrew-tap.git" "$tap"
           cp "$RUNNER_TEMP/rexboard.rb" "$tap/Formula/rexboard.rb"
