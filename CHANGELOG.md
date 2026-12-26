@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.39.0](https://github.com/vanducng/rexboard/compare/v0.38.0...v0.39.0) (2026-12-26)
+
+
+### Features
+
+* **jump:** jump to panes on a host reached without Tailscale ([#211](https://github.com/vanducng/rexboard/issues/211)) ([6839fae](https://github.com/vanducng/rexboard/commit/6839fae12ca3c2d6221930f545f496ce7e1740a2))
+* **serve:** date the lines in serve.log and say when a serve crashed ([#206](https://github.com/vanducng/rexboard/issues/206)) ([d9f14ab](https://github.com/vanducng/rexboard/commit/d9f14abd8198489b2845b8694e0f96ceb7fe82f8))
+
+
+### Bug Fixes
+
+* **serve:** keep the log and history within limits while serve runs ([#210](https://github.com/vanducng/rexboard/issues/210)) ([064a1e1](https://github.com/vanducng/rexboard/commit/064a1e160ff41737266107060807b91fbc80452d))
+* **serve:** keep the usage file of every live tmux pane ([#207](https://github.com/vanducng/rexboard/issues/207)) ([2e8e276](https://github.com/vanducng/rexboard/commit/2e8e276553b625b2270e4a038efee1127de0f50d))
+
 ## [0.38.0](https://github.com/vanducng/rexboard/compare/v0.37.2...v0.38.0) (2026-12-25)
 
 
