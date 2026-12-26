@@ -10,7 +10,7 @@ rexboard is one binary for macOS on Apple silicon and Linux x86_64. Releases sho
 
 - Conventional Commits drive versions through release-please. `fix` is a patch; `feat` and breaking changes are a minor below 1.0. Nobody edits `CHANGELOG.md` or the version by hand.
 - Merging the release PR tags the release and creates it as a draft. The same workflow run builds both targets, checks `--version` against the tag, uploads the archives with `SHA256SUMS` to the draft, and only then publishes it.
-- Homebrew (`vanducng/tap`) is the main install; its formula is rendered from `SHA256SUMS`. `install.sh` stays for machines without Homebrew and for older releases, and refuses a checksum mismatch.
+- Homebrew (`vanducng/tap`) is the main install; its formula is rendered from `SHA256SUMS`, for the latest release only. `install.sh` stays for machines without Homebrew and for older releases, and refuses a checksum mismatch.
 - `rexboard upgrade` upgrades the way rexboard was installed and never runs `sudo`. serve restarts itself on the next command ([2](0002-one-serve-daemon-many-clients.md)).
 
 ## Consequences

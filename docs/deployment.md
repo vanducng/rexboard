@@ -20,7 +20,9 @@ Conventional commits drive releases.
 2. `fix` bumps the patch. `feat` and breaking changes bump the minor while the version is below 1.0. `docs`, `refactor`, `chore`, `test`, and `ci` alone cut no release.
 3. Merging the release PR updates `Cargo.toml` and `Cargo.lock`, tags `vX.Y.Z`, and creates the GitHub release as a draft, with release-please's notes. `draft` and `force-tag-creation` in `.release-please-config.json` do this: the tag has to exist at once, for the build to check it out and for release-please to find the last release.
 4. The same `release` workflow run builds `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` with `cargo build --release --locked`, checks that `rexboard --version` matches the tag, and packs `rexboard`, `README.md`, and `LICENSE` into `rexboard-vX.Y.Z-TARGET.tar.gz`. The `publish` job uploads both archives and `SHA256SUMS` to the draft, then publishes it. Until then `releases/latest`, `install.sh` and `rexboard upgrade` stay on the last complete version. A version that finishes after a higher one is public does not become the latest.
-5. The `homebrew` job renders `Formula/rexboard.rb` from that release's `SHA256SUMS` with `scripts/homebrew-formula.sh` and commits it to [vanducng/homebrew-tap](https://github.com/vanducng/homebrew-tap) with the `HOMEBREW_TAP_GITHUB_TOKEN` secret. Without the secret it skips with a notice. It runs only after `publish` succeeds, or on its own with `homebrew_only` (see below), which cannot read a draft. A formula that is already at the tag commits nothing.
+5. The `homebrew` job renders `Formula/rexboard.rb` from that release's `SHA256SUMS` with `scripts/homebrew-formula.sh` and commits it to [vanducng/homebrew-tap](https://github.com/vanducng/homebrew-tap) with the `HOMEBREW_TAP_GITHUB_TOKEN` secret. Without the secret it skips with a notice. It runs only after `publish` succeeds, or on its own with `homebrew_only` (see below), which cannot read a draft. It moves the tap only when the tag is the one `releases/latest` names, so finishing an older version leaves the tap alone, with a notice. A formula that is already at the tag commits nothing.
+
+After a release goes public, `releases/latest` should name it. If it does not, `gh release edit vX.Y.Z --repo vanducng/rexboard --latest` puts it right; then run the workflow with `homebrew_only` (see below), since the tap was not moved.
 
 Do not edit `CHANGELOG.md` or the version by hand. To force a version, push an empty commit to `main` with a `Release-As: X.Y.Z` footer.
 
@@ -36,22 +38,22 @@ The release stays a draft, which only people with push access see, so installs a
 gh workflow run release --repo vanducng/rexboard -f tag=vX.Y.Z
 ```
 
-That builds the tag again, uploads the files, publishes the release and writes the formula. Do not publish the draft on the GitHub page: it would be public without its files.
+That builds the tag again, uploads the files, publishes the release and writes the formula. Do not publish the draft on the GitHub page: it would be public without its files. On the release PR's own run, "Re-run failed jobs" also finishes it, but "Re-run all jobs" ends green and does nothing.
 
 If the machine does not come again, run it again. While the release is a draft, a failed run changes nothing users see, and the next one replaces any files it left. Runs started from `main` take turns, so a second one waits for the first. Once one has published the release, cancel any still waiting: it would replace the public files with new sha256 sums.
 
 ## Rebuild assets
 
-Run the `release` workflow by hand with an existing tag, like `v0.1.0`, to rebuild that tag's archives, upload them again and republish the Homebrew formula for that tag. A release that is already public stays public while its files are replaced:
+Run the `release` workflow by hand with an existing tag, like `v0.1.0`, to rebuild that tag's archives and upload them again; for the latest release it republishes the Homebrew formula too. A release that is already public stays public while its files are replaced:
 
 ```bash
 gh workflow run release --repo vanducng/rexboard -f tag=v0.1.0
 ```
 
-That gives the archives new sha256 sums, so do not run it on a release people already installed. To publish only the Homebrew formula from a release's existing archives and `SHA256SUMS`, add `homebrew_only`. It skips release-please and the build, and leaves the release untouched:
+That gives the archives new sha256 sums, so do not run it on a release people already installed. To publish only the Homebrew formula from the latest release's existing archives and `SHA256SUMS`, add `homebrew_only`. It skips release-please and the build, and leaves the release untouched:
 
 ```bash
-gh workflow run release --repo vanducng/rexboard -f tag=v0.2.0 -f homebrew_only=true
+gh workflow run release --repo vanducng/rexboard -f tag=vX.Y.Z -f homebrew_only=true
 ```
 
 ## Install or upgrade
